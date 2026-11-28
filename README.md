@@ -86,7 +86,7 @@ bundled tree and not from the repository's `venv`, and runs the app for at most
 
 ## Download
 
-[Download AppImage v1.04.1](https://github.com/Mel0nABC/mlncommander/releases/download/v1.04.1/mlnCommander_v1.04.1.AppImage)
+[Download AppImage v1.05](https://github.com/Mel0nABC/mlncommander/releases/download/v1.05/mlnCommander_v1.05.AppImage)
 
 
 ## Licenses
