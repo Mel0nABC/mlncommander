@@ -111,7 +111,7 @@ S20. User decision after T15: a privileged command must still report its own err
 | T13 | Download to an exclusive destination without deleting another worker's file | S9, S17 | scoped worker | `3ad1ab5` |
 | T14 | Bounded sudo password read with a real wrong-password outcome | S9, S18 | scoped worker | `3611d1e` |
 | T15 | Catch a re-prompt in any locale without killing a running command | S9, S19 | scoped worker | `7a00656` |
-| T16 | Keep the user locale for privileged command output while sudo stays untranslated | S9, S20 | scoped worker | pending |
+| T16 | Keep the user locale for privileged command output while sudo stays untranslated | S9, S20 | scoped worker | `7cde1b5` |
 
 ### Delivery shape
 
@@ -395,3 +395,19 @@ Read-only attribution against base b3534e6. All three are candidate-caused:
   wrong-password detection.
 - Evidence: `pytest -o addopts="" -q` -> 71 passed, 12 subtests; headless
   `unittest discover -s test` -> Ran 70, OK (skipped=6).
+
+### T16 evidence (2026-11-28)
+
+- sudo keeps the fixed untranslated locale; the command after `--` is started
+  through `env` with one validated `LC_ALL` assignment, so command errors are back
+  in the user's language while rejection detection still works.
+- The locale is read from `LC_ALL`, then `LC_MESSAGES`, then `LANG`, and used only
+  when it is a single safe token; otherwise the fixed fallback applies. An already
+  untranslated locale adds no argument. Every value is one argument, no shell.
+- RED before the change: the vector lacked the assignment (10 failures). GREEN
+  after: focused file 16 passed; hostile values such as `es_ES.UTF-8; rm -rf /`
+  produce a single token or the fallback.
+- Not executed against a real sudo (no password available here); the locale
+  delivery was verified with the real `env` binary.
+- Evidence: `pytest -o addopts="" -q` -> 75 passed, 23 subtests; headless
+  `unittest discover -s test` -> Ran 74, OK (skipped=6).
