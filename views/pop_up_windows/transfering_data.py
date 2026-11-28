@@ -165,7 +165,9 @@ class Transfering(Gtk.Window):
             time_now = time.time()
             if self.src_info and self.dst_info:
 
-                if self.src_info.stat().st_size < 100485760:
+                # The size arrives already measured: no stat of a network
+                # file in the GTK main context.
+                if int(src_size_text) < 100485760:
                     update_worker()
 
                 if (time_now - self.time_file) >= 1:
@@ -205,9 +207,15 @@ class Transfering(Gtk.Window):
         asyncio.ensure_future(response())
 
     def on_finish_close(self) -> None:
+        """
+        Close the window once the transfer ended.
+
+        The panel reload belongs to the copy, which schedules exactly one per
+        panel: reloading here listed a network directory synchronously while
+        the window closed, about a second per 1000 entries.
+        """
         self.finish_background()
         self.destroy()
-        self.dst_explorer.load_new_path(self.dst_explorer.actual_path)
         self.actions.set_explorer_to_focused(self.src_explorer, self.win)
 
     def to_background(self, button: Gtk.Button = None) -> None:
