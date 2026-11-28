@@ -50,6 +50,7 @@ class Properties(Gtk.Window):
         self.thread_list = self.information.list_thread
 
         permissions = Permissions(self, self.path_list, self.information)
+        self.permissions = permissions
 
         notebook.append_page(self.information, Gtk.Label.new(_("Información")))
         notebook.append_page(permissions, Gtk.Label.new(_("Permisos")))
@@ -76,8 +77,10 @@ class Properties(Gtk.Window):
 
             # Stop both scans through the shared stop flag and drop every
             # queued UI update. The worker threads are daemons and are never
-            # joined from the main context.
+            # joined from the main context. The permissions poller follows
+            # this close through its stop listener.
             self.information.stop()
+            self.permissions.stop()
 
         self.connect("unrealize", on_unrealize)
 

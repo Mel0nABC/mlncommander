@@ -7,16 +7,21 @@ from utilities.log_manager import LogManager
 from entity.properties_enty import PropertiesEnty
 from utilities.sistem_info import SistemInformation
 from controls.actions import Actions
+from views.properties.mlncommander_information import (
+    Main_thread_dispatcher,
+)
 import threading
-import time
 from pathlib import Path
 import gi
-from gi.repository import Gtk, Gio, GLib, GObject, Pango
+from gi.repository import Gtk, Gio, GObject, Pango
 
 gi.require_version("Gtk", "4.0")
 
 
 class Permissions(Gtk.Box):
+
+    #: Seconds between two looks at the information scan.
+    POLL_INTERVAL = 0.2
 
     def __init__(
         self, win: Gtk.Window, path_list: list[Path], information: Gtk.Box
@@ -28,7 +33,14 @@ class Permissions(Gtk.Box):
         self.action = Actions()
         self.list_store = Gio.ListStore.new(PropertiesEnty)
         self.information = information
-        self.result_total_files = self.information.result_total_files
+        # The summary is filled in when the information scan answers, so it
+        # starts empty and only the poller below writes it.
+        self.result_total_files = None
+        # The poller only queues work here: every widget of the summary is
+        # built in the main context, and nothing is delivered once closed.
+        self.dispatcher = Main_thread_dispatcher()
+        self.stop_event = threading.Event()
+        self.poller_thread = None
 
         self.user_list = Gtk.StringList.new(
             SistemInformation.get_sistem_users()
@@ -45,6 +57,20 @@ class Permissions(Gtk.Box):
         self.append(self.create_top_menu())
         self.append(self.create_permissions())
         self.append(self.create_bottom_menu())
+
+        # The summary of this page comes from the information scan, so the
+        # close of that view (the close of the window) stops this page too.
+        self.information.add_stop_listener(self.stop)
+
+    def stop(self) -> None:
+        """
+        Stop the poller and drop any queued summary.
+
+        Idempotent: the information view calls it on close through the stop
+        listener, and the window calls it again while closing.
+        """
+        self.stop_event.set()
+        self.dispatcher.invalidate()
 
     def create_top_menu(self) -> Gtk.Box:
         # START TOP MENU
@@ -72,78 +98,92 @@ class Permissions(Gtk.Box):
 
     def create_left_content(self) -> Gtk.Box:
 
-        def waiting_to_create(loading_box: Gtk.Box):
-            checking = True
-            while checking:
-                time.sleep(0.2)
-                self.result_total_files = self.information.result_total_files
-                if self.result_total_files:
-                    left_box = Gtk.Box(
-                        orientation=Gtk.Orientation.VERTICAL, spacing=5
-                    )
-                    left_box.set_valign(Gtk.Align.CENTER)
-
-                    left_content = Gtk.Box(
-                        orientation=Gtk.Orientation.VERTICAL, spacing=5
-                    )
-                    left_content.set_margin_top(20)
-                    left_content.set_margin_end(20)
-                    left_content.set_margin_bottom(20)
-                    left_content.set_margin_start(20)
-                    left_content.set_hexpand(True)
-
-                    title_label = Gtk.Label.new(_("Información del contenido"))
-                    title_label.set_halign(Gtk.Align.START)
-                    title_label.set_valign(Gtk.Align.CENTER)
-                    title_label.set_margin_bottom(20)
-
-                    left_content.append(title_label)
-
-                    folders_str_lsb = Gtk.Label.new(_("Subcarpetas totales:"))
-                    files_str_lsb = Gtk.Label.new(_("Archivos totales:"))
-                    total_size_str_lsb = Gtk.Label.new(_("Tamaño total:"))
-
-                    folders_str_lsb.set_xalign(0.0)
-                    files_str_lsb.set_xalign(0.0)
-                    total_size_str_lsb.set_xalign(0.0)
-
-                    folders_str_lsb.set_width_chars(25)
-                    files_str_lsb.set_width_chars(25)
-                    total_size_str_lsb.set_width_chars(25)
-
-                    folders_lsb = Gtk.Label.new(
-                        str(self.result_total_files["folders"])
-                    )
-                    files_lsb = Gtk.Label.new(
-                        str(self.result_total_files["files"])
-                    )
-                    total_size_lsb = Gtk.Label.new(
-                        File_manager().get_size_and_unit(
-                            self.result_total_files["total_size"]
-                        )
-                    )
-
-                    grid = Gtk.Grid(column_spacing=10, row_spacing=5)
-
-                    grid.attach(folders_str_lsb, 0, 0, 1, 1)
-                    grid.attach(files_str_lsb, 0, 1, 1, 1)
-                    grid.attach(total_size_str_lsb, 0, 2, 1, 1)
-                    grid.attach(folders_lsb, 1, 0, 1, 1)
-                    grid.attach(files_lsb, 1, 1, 1, 1)
-                    grid.attach(total_size_lsb, 1, 2, 1, 1)
-
-                    left_content.append(grid)
-
-                    left_box.append(left_content)
-
-                    GLib.idle_add(self.main_center.remove, loading_box)
-                    GLib.idle_add(self.main_center.prepend, left_box)
-                    checking = False
-
         loading_box = self.add_loading_box()
-        threading.Thread(target=waiting_to_create, args=(loading_box,)).start()
+        self.poller_thread = threading.Thread(
+            target=self.waiting_to_create,
+            args=(loading_box,),
+            name="waiting_to_create",
+            daemon=True,
+        )
+        self.poller_thread.start()
 
         return loading_box
+
+    def waiting_to_create(self, loading_box: Gtk.Box) -> None:
+        """
+        Worker: wait for the information scan and publish its summary.
+
+        This runs in a daemon thread that never touches a widget. The stop
+        latch ends it at once when the window closes, so an early close
+        cannot strand it, and the summary is handed to `show_summary`, which
+        builds every widget in the main context.
+        """
+        while not self.stop_event.wait(self.POLL_INTERVAL):
+            result = self.information.result_total_files
+
+            if not result:
+                continue
+
+            self.result_total_files = result
+            self.dispatcher.post(self.show_summary, loading_box, result)
+            return
+
+    def show_summary(self, loading_box: Gtk.Box, result: dict) -> None:
+        """
+        Build the summary of the content. Runs in the main context.
+        """
+        self.result_total_files = result
+
+        left_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+        left_box.set_valign(Gtk.Align.CENTER)
+
+        left_content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+        left_content.set_margin_top(20)
+        left_content.set_margin_end(20)
+        left_content.set_margin_bottom(20)
+        left_content.set_margin_start(20)
+        left_content.set_hexpand(True)
+
+        title_label = Gtk.Label.new(_("Información del contenido"))
+        title_label.set_halign(Gtk.Align.START)
+        title_label.set_valign(Gtk.Align.CENTER)
+        title_label.set_margin_bottom(20)
+
+        left_content.append(title_label)
+
+        folders_str_lsb = Gtk.Label.new(_("Subcarpetas totales:"))
+        files_str_lsb = Gtk.Label.new(_("Archivos totales:"))
+        total_size_str_lsb = Gtk.Label.new(_("Tamaño total:"))
+
+        folders_str_lsb.set_xalign(0.0)
+        files_str_lsb.set_xalign(0.0)
+        total_size_str_lsb.set_xalign(0.0)
+
+        folders_str_lsb.set_width_chars(25)
+        files_str_lsb.set_width_chars(25)
+        total_size_str_lsb.set_width_chars(25)
+
+        folders_lsb = Gtk.Label.new(str(result["folders"]))
+        files_lsb = Gtk.Label.new(str(result["files"]))
+        total_size_lsb = Gtk.Label.new(
+            File_manager().get_size_and_unit(result["total_size"])
+        )
+
+        grid = Gtk.Grid(column_spacing=10, row_spacing=5)
+
+        grid.attach(folders_str_lsb, 0, 0, 1, 1)
+        grid.attach(files_str_lsb, 0, 1, 1, 1)
+        grid.attach(total_size_str_lsb, 0, 2, 1, 1)
+        grid.attach(folders_lsb, 1, 0, 1, 1)
+        grid.attach(files_lsb, 1, 1, 1, 1)
+        grid.attach(total_size_lsb, 1, 2, 1, 1)
+
+        left_content.append(grid)
+
+        left_box.append(left_content)
+
+        self.main_center.remove(loading_box)
+        self.main_center.prepend(left_box)
 
     def create_right_content(self) -> Gtk.Box:
 

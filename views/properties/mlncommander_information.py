@@ -179,6 +179,10 @@ class Information(Gtk.Box):
         self.scanner = Properties_scanner(
             self.file_manager, self.path_list, self.dispatcher
         )
+        # Close latch: every worker waits on it instead of sleeping in a
+        # loop, and every page that follows this scan hears about the close.
+        self._stop_event = threading.Event()
+        self._stop_listeners = []
         self.path_rows = []
         # The worker publishes rows in order, so duplicates of the same path
         # are filled one row at a time instead of both hitting the first.
@@ -234,10 +238,32 @@ class Information(Gtk.Box):
 
     def stop(self) -> None:
         """
-        Stop both workers and drop every queued UI update.
+        Stop both workers, drop every queued UI update and close the latch.
+
+        Idempotent, so the pages that follow this scan stop exactly once.
         """
         self.file_manager.set_stop(True)
         self.dispatcher.invalidate()
+
+        if self._stop_event.is_set():
+            return
+
+        self._stop_event.set()
+        listeners = self._stop_listeners
+        self._stop_listeners = []
+
+        for listener in listeners:
+            listener()
+
+    def add_stop_listener(self, listener) -> None:
+        """
+        Run `listener` when this view stops, at once if it already did.
+        """
+        if self._stop_event.is_set():
+            listener()
+            return
+
+        self._stop_listeners.append(listener)
 
     # Worker side: filesystem work only, no Gtk object is created here.
 
