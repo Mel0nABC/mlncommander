@@ -118,6 +118,14 @@ S25. The first paint must show the rows that fit on screen from a names-only pas
 S26. Sorting and the search mode must keep working while the metadata arrives, and no
      GTK call may happen off the main thread.
 
+S27. User report after T18: "no aparecen los directorios y archivos ordenados por
+     nombre". Entering /bin or /usr/bin must show directories first and then files by
+     name, exactly as the blocking listing did, before any metadata has arrived.
+
+S28. User report after T18: "para que aparezcan los metadatos, tienes que bajar filas
+     como para que redibuje". An enriched value must appear in its cell without the user
+     scrolling, as soon as its batch is applied.
+
 ## Tasks
 
 | ID | Task | Specs | Route | Commit |
@@ -140,6 +148,7 @@ S26. Sorting and the search mode must keep working while the metadata arrives, a
 | T16 | Keep the user locale for privileged command output while sudo stays untranslated | S9, S20 | scoped worker | `7cde1b5` |
 | T17 | Make network copies fast: large buffer, throttled progress, one refresh | S9, S21-S23 | scoped worker | `36c0d25` |
 | T18 | Progressive listing: names first, metadata enriched in the background | S9, S24-S26 | scoped worker | `82c1173` |
+| T19 | Fix the T18 regressions: name order and metadata that only appears on scroll | S9, S27-S28 | scoped worker | pending |
 
 ### Delivery shape
 
