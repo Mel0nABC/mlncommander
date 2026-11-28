@@ -13,6 +13,7 @@ There is no network here: `urllib.request.urlretrieve` is replaced by a
 stub that writes real bytes to the real destination.
 """
 
+import os
 import threading
 import time
 import unittest
@@ -140,6 +141,12 @@ class DownloadRaceTest(unittest.TestCase):
     Two drops resolving to one name, and a failure that must not delete
     a destination another worker wrote.
     """
+
+    @staticmethod
+    def open_fds():
+        if not os.path.isdir("/proc/self/fd"):
+            return None
+        return sorted(os.listdir("/proc/self/fd"))
 
     def start_download(self, explorer, url, dst_file, dst_dir):
         thread = threading.Thread(
@@ -270,6 +277,157 @@ class DownloadRaceTest(unittest.TestCase):
                     thread.join(20)
 
             self.assertEqual(len(retriever.calls), 1)
+
+
+class DownloadClaimTest(unittest.TestCase):
+    """
+    The worker's own O_EXCL claim is the only thing that decides who may
+    write a destination, and a failed claim leaves nothing behind.
+    """
+
+    @staticmethod
+    def open_fds():
+        if not os.path.isdir("/proc/self/fd"):
+            return None
+        return sorted(os.listdir("/proc/self/fd"))
+
+    def start_download(self, explorer, url, dst_file, dst_dir):
+        thread = threading.Thread(
+            target=run_download,
+            args=(explorer, url, dst_file, dst_dir),
+            daemon=True,
+        )
+        thread.start()
+        return thread
+
+    def test_a_claim_never_follows_a_symlink_and_leaks_no_descriptor(self):
+        url = "https://example.invalid/report.pdf"
+        retriever = StubRetriever({url: b"new bytes"})
+        before = self.open_fds()
+        if before is None:
+            self.skipTest("/proc/self/fd is not available")
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            outside = root / "outside"
+            outside.mkdir()
+            target = outside / "real.pdf"
+            target.write_bytes(b"keep me")
+            dst_dir = root / "downloads"
+            dst_dir.mkdir()
+            dst_file = dst_dir / "report.pdf"
+            dst_file.symlink_to(target)
+            explorer = StubExplorer()
+
+            with (
+                mock.patch.object(explorer_module, "GLib", ImmediateGLib()),
+                mock.patch.object(
+                    urllib.request, "urlretrieve", retriever
+                ),
+            ):
+                thread = self.start_download(
+                    explorer, url, dst_file, dst_dir
+                )
+                thread.join(20)
+                self.assertFalse(
+                    thread.is_alive(), "a download worker never returned"
+                )
+
+            after = self.open_fds()
+
+            self.assertEqual(
+                target.read_bytes(),
+                b"keep me",
+                "claiming the destination followed the symlink and overwrote"
+                " the file it points at",
+            )
+            self.assertTrue(dst_file.is_symlink())
+            self.assertEqual(os.readlink(dst_file), str(target))
+            self.assertEqual(
+                retriever.calls,
+                [],
+                "a destination that is already taken still reached the"
+                " network",
+            )
+            self.assertEqual(explorer.action.alerts, [EXISTS_MSG])
+            self.assertEqual(explorer.refreshed, [])
+            self.assertEqual(
+                after, before, "the claim leaked a descriptor"
+            )
+
+    def test_a_claim_that_fails_removes_only_its_own_partial(self):
+        url_a = "https://example.invalid/a.zip"
+        url_b = "https://example.invalid/b.zip"
+        claimed = threading.Event()
+        release = threading.Event()
+        calls = []
+
+        def slow_failure(url, dst_file):
+            calls.append(url)
+            Path(dst_file).write_bytes(b"partial bytes")
+            claimed.set()
+            release.wait(10)
+            raise OSError("connection reset")
+
+        def unexpected(url, dst_file):
+            calls.append(url)
+            Path(dst_file).write_bytes(b"second worker")
+            return str(dst_file), None
+
+        def retriever(url, dst_file):
+            if url == url_a:
+                return slow_failure(url, dst_file)
+            return unexpected(url, dst_file)
+
+        with TemporaryDirectory() as tmp:
+            dst_dir = Path(tmp)
+            dst_file = dst_dir / "same.zip"
+            explorer = StubExplorer()
+
+            with (
+                mock.patch.object(explorer_module, "GLib", ImmediateGLib()),
+                mock.patch.object(
+                    urllib.request, "urlretrieve", retriever
+                ),
+            ):
+                try:
+                    first = self.start_download(
+                        explorer, url_a, dst_file, dst_dir
+                    )
+                    self.assertTrue(
+                        claimed.wait(10),
+                        "the first worker never claimed the destination",
+                    )
+
+                    second = self.start_download(
+                        explorer, url_b, dst_file, dst_dir
+                    )
+                    second.join(20)
+                    self.assertFalse(second.is_alive())
+                finally:
+                    release.set()
+
+                first.join(20)
+                self.assertFalse(first.is_alive())
+
+            self.assertEqual(
+                calls, [url_a], "the refused worker still reached the network"
+            )
+            self.assertFalse(
+                dst_file.exists(),
+                "the failed worker left its partial file behind",
+            )
+            self.assertEqual(len(explorer.action.alerts), 2)
+            self.assertIn(EXISTS_MSG, explorer.action.alerts)
+            failures = [
+                alert
+                for alert in explorer.action.alerts
+                if alert != EXISTS_MSG
+            ]
+            self.assertEqual(len(failures), 1)
+            self.assertTrue(failures[0].startswith(FAILURE_PREFIX))
+            self.assertIn("connection reset", failures[0])
+            self.assertEqual(explorer.refreshed, [])
 
 
 class DownloadSuccessTest(unittest.TestCase):

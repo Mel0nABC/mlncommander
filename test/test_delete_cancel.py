@@ -231,6 +231,227 @@ class DeletionCancellationTest(unittest.TestCase):
                 1,
                 "the cancelled deletion finished the second deletion's dialog",
             )
+    @staticmethod
+    def count_files(root):
+        return sum(1 for path in root.rglob("*") if path.is_file())
+
+    def build_remove(self):
+        """A Remove whose alerts are recorded and whose cancel is signalled."""
+        remove = Remove()
+        alerts = []
+        answered = threading.Event()
+
+        def show_msg_alert(*args):
+            alerts.append(args)
+            answered.set()
+
+        remove.action = SimpleNamespace(
+            show_msg_alert=show_msg_alert,
+            set_explorer_to_focused=lambda *args: None,
+        )
+        return remove, alerts, answered
+
+    def cancel_when_answered(self, dialog, answered, timeout=10):
+        dialog.cancel()
+        self.assertTrue(
+            answered.wait(timeout),
+            "the cancellation never reached the deletion",
+        )
+
+    def test_cancelling_the_second_deletion_leaves_the_first_running(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            first = self.build_tree(root, "first", 3)
+            second = self.build_tree(root, "second", 10)
+            src = _FakeExplorer(root)
+            dst = _FakeExplorer(root)
+            parent = SimpleNamespace()
+            remove, alerts, answered = self.build_remove()
+            errors = []
+            remove.access_control = mock.Mock(
+                validate_src_write=lambda *args: True
+            )
+            original_unlink = Path.unlink
+            first_unlinked = threading.Event()
+            second_parked = threading.Event()
+            release_second = threading.Event()
+            deleted = {"first": 0, "second": 0}
+            second_worker = []
+
+            def slow_unlink(path, *args, **kwargs):
+                owner = path.parent.name
+
+                if owner == "second" and deleted["second"] == 0:
+                    second_worker.append(threading.current_thread())
+                    second_parked.set()
+                    release_second.wait(10)
+
+                result = original_unlink(path, *args, **kwargs)
+                if owner in deleted:
+                    deleted[owner] += 1
+                if owner == "first":
+                    first_unlinked.set()
+                return result
+
+            with mock.patch.object(Path, "unlink", slow_unlink):
+                try:
+                    first_call = threading.Thread(
+                        target=self.run_delete(
+                            remove, parent, src, dst, [first], errors
+                        ),
+                        name="first-delete",
+                        daemon=True,
+                    )
+                    first_call.start()
+                    first_dialog = self.wait_for_dialog(0)
+                    self.assertTrue(
+                        first_unlinked.wait(10),
+                        "the first deletion never started unlinking",
+                    )
+
+                    second_call = threading.Thread(
+                        target=self.run_delete(
+                            remove, parent, src, dst, [second], errors
+                        ),
+                        name="second-delete",
+                        daemon=True,
+                    )
+                    second_call.start()
+                    second_dialog = self.wait_for_dialog(1)
+                    self.assertTrue(
+                        second_parked.wait(10),
+                        "the second deletion never reached its tree",
+                    )
+
+                    self.cancel_when_answered(second_dialog, answered)
+                finally:
+                    release_second.set()
+
+                second_call.join(10)
+                self.assertFalse(
+                    second_call.is_alive(),
+                    "the cancelled deletion never stopped",
+                )
+                self.assertTrue(second_worker, "the second worker never ran")
+                second_worker[0].join(10)
+                self.assertFalse(
+                    second_worker[0].is_alive(),
+                    "the cancelled worker kept unlinking its tree",
+                )
+                self.assertTrue(
+                    first_dialog.finished.wait(10),
+                    "the first deletion was stopped by the second one",
+                )
+                first_call.join(10)
+                self.assertFalse(first_call.is_alive())
+                self.assertEqual(errors, [])
+
+            self.assertFalse(
+                first.exists(),
+                "cancelling the second deletion stopped the first one",
+            )
+            self.assertEqual(deleted["first"], 3)
+            self.assertEqual(
+                first_dialog.finish_calls,
+                1,
+                "the first dialog was not finished exactly once",
+            )
+            self.assertEqual(
+                second_dialog.finish_calls,
+                0,
+                "the cancelled dialog was finished after it already closed",
+            )
+            self.assertGreater(
+                self.count_files(second),
+                0,
+                "the cancelled deletion kept unlinking its tree",
+            )
+            self.assertEqual(deleted["second"], 1)
+            self.assertEqual(len(alerts), 1)
+
+    def test_a_cancelled_recursive_delete_stops_inside_the_tree(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            top = root / "top"
+            deep = top / "a" / "b"
+            deep.mkdir(parents=True)
+            for index in range(2):
+                (top / f"top-{index}.txt").write_text("payload")
+                (top / "a" / f"mid-{index}.txt").write_text("payload")
+                (deep / f"inner-{index}.txt").write_text("payload")
+            src = _FakeExplorer(root)
+            dst = _FakeExplorer(root)
+            parent = SimpleNamespace()
+            remove, alerts, answered = self.build_remove()
+            remove.access_control = mock.Mock(
+                validate_src_write=lambda *args: True
+            )
+            errors = []
+            total = self.count_files(top)
+            self.assertEqual(total, 6)
+            original_unlink = Path.unlink
+            parked = threading.Event()
+            release = threading.Event()
+            deleted = []
+            worker = []
+
+            def slow_unlink(path, *args, **kwargs):
+                if not deleted:
+                    worker.append(threading.current_thread())
+                    parked.set()
+                    release.wait(10)
+                result = original_unlink(path, *args, **kwargs)
+                deleted.append(path)
+                return result
+
+            with mock.patch.object(Path, "unlink", slow_unlink):
+                call = threading.Thread(
+                    target=self.run_delete(
+                        remove, parent, src, dst, [top], errors
+                    ),
+                    name="recursive-delete",
+                    daemon=True,
+                )
+                call.start()
+                dialog = self.wait_for_dialog(0)
+                try:
+                    self.assertTrue(
+                        parked.wait(10),
+                        "the recursive deletion never reached a file",
+                    )
+                    self.cancel_when_answered(dialog, answered)
+                finally:
+                    release.set()
+
+                call.join(10)
+                self.assertFalse(
+                    call.is_alive(),
+                    "the cancelled recursive deletion never stopped",
+                )
+                self.assertTrue(worker, "the worker never ran")
+                worker[0].join(10)
+                self.assertFalse(
+                    worker[0].is_alive(),
+                    "the cancelled worker kept deleting inside the tree",
+                )
+                self.assertEqual(errors, [])
+
+            remaining = self.count_files(top)
+            self.assertGreater(
+                remaining, 0, "the cancelled deletion emptied the whole tree"
+            )
+            self.assertLess(
+                remaining,
+                total,
+                "the deletion stopped before it deleted anything",
+            )
+            self.assertTrue(top.exists(), "the cancelled tree was removed")
+            self.assertEqual(len(alerts), 1)
+            self.assertEqual(
+                dialog.finish_calls,
+                0,
+                "the cancelled dialog was finished after it already closed",
+            )
 
 
 if __name__ == "__main__":

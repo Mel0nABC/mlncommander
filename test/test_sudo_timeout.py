@@ -2,12 +2,15 @@
 #
 # SPDX-License-Identifier: MIT
 """
-Regression test for the sudo password read (S18).
+Regression test for the sudo password read (S18, S19).
 
-The pty rewrite keeps the pty open, so a wrong password makes sudo print
-"Sorry, try again", re-prompt and wait for input that never arrives. The
-read must be bounded, the child must be terminated when the deadline
-expires, and every path must close the pty and reap the child.
+The pty rewrite keeps the pty open, so a wrong password makes sudo ask for
+it again and wait for input that never arrives. The read must be bounded,
+the re-prompt must be recognised under any user locale (sudo translates
+its own messages, so the child is run with a fixed locale), command output
+that merely contains a phrase sudo also uses must never look like a
+rejection, the child must be terminated when the deadline expires, and
+every path must close every descriptor and reap the child.
 
 No real sudo is used: the child is a stub process that speaks the same
 password/re-prompt protocol on the pty it inherits.
@@ -18,6 +21,7 @@ import subprocess
 import sys
 import time
 import unittest
+from unittest import mock
 
 import gi
 
@@ -29,8 +33,8 @@ from utilities.i18n import _ as tr  # noqa: E402
 
 PASSWORD = "correct horse battery staple"
 
-# Reads the password, answers with the marker sudo prints on a bad password
-# and then waits forever for a second one.
+# Reads the password, answers with the re-prompt sudo prints on a bad
+# password and then waits forever for a second one.
 REPROMPT_STUB = """
 import sys
 import time
@@ -47,6 +51,73 @@ SILENT_STUB = """
 import sys
 import time
 
+sys.stdin.readline()
+time.sleep(120)
+"""
+
+# Speaks the localised catalogue unless the child environment is the fixed
+# locale this module is expected to enforce: under a Spanish locale sudo says
+# "Lo siento, pruebe otra vez." and re-prompts, and that re-prompt is what a
+# locale table would miss.
+LOCALE_SENSITIVE_REPROMPT_STUB = """
+import os
+import sys
+import time
+
+prompt = "[sudo] password for tester: "
+rejected = "Sorry, try again.\\n"
+forced = (
+    os.environ.get("LC_ALL") == "C"
+    and os.environ.get("LANG") == "C"
+    and os.environ.get("LANGUAGE") == "C"
+)
+
+if not forced:
+    prompt = "[sudo] contrase\u00f1a para tester: "
+    rejected = "Lo siento, pruebe otra vez.\\n"
+
+sys.stdin.readline()
+sys.stdout.write(prompt + rejected + prompt)
+sys.stdout.flush()
+time.sleep(120)
+"""
+
+# A real command that fails with a phrase the old markers matched.
+MARKER_IN_OUTPUT_STUB = """
+import sys
+
+sys.stdin.readline()
+sys.stderr.write(
+    "chmod: cannot access 'try again.txt': No such file or directory\\n"
+)
+sys.stderr.flush()
+sys.exit(1)
+"""
+
+# The same shape, but the command prints sudo's own prompt line as a name.
+# It is still a finished command, never an interactive re-prompt, so the two
+# prompt-shaped lines must not be mistaken for a rejection.
+PROMPT_IN_OUTPUT_STUB = """
+import sys
+
+sys.stdout.write("[sudo] password for tester: ")
+sys.stdout.flush()
+sys.stdin.readline()
+sys.stderr.write(
+    "chmod: cannot access '[sudo] password for tester: ': "
+    "No such file or directory\\n"
+)
+sys.stderr.flush()
+sys.exit(1)
+"""
+
+# Ignores the polite termination, so it has to be killed.
+STUBBORN_STUB = """
+import signal
+import sys
+import time
+
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
 sys.stdin.readline()
 time.sleep(120)
 """
@@ -158,6 +229,114 @@ class BoundedSudoPasswordReadTest(unittest.TestCase):
         self.assertEqual(result, {"status": True, "msg": True})
         self.assertLess(elapsed, self.manager.SUDO_TIMEOUT + 5.0)
         self.assert_child_reaped(stub)
+
+    def test_a_reprompt_in_another_locale_is_still_an_incorrect_password(self):
+        stub = StubSpawn(LOCALE_SENSITIVE_REPROMPT_STUB)
+        # The user runs the application in Spanish; sudo would answer in
+        # Spanish too unless the child locale is forced.
+        spanish = {
+            "LC_ALL": "es_ES.UTF-8",
+            "LANG": "es_ES.UTF-8",
+            "LANGUAGE": "es",
+        }
+        self.manager.SUDO_TIMEOUT = 5.0
+
+        with mock.patch.dict(os.environ, spanish):
+            # Resolve the expected wording under the same locale the call
+            # runs in, so the assertion is not about the harness locale.
+            expected = tr("Password incorrecto")
+            result, elapsed = self.run_sudo(
+                stub, ("chmod", "u=rwx", "/tmp/x")
+            )
+
+        self.assertEqual(result, {"status": False, "msg": expected})
+        self.assertLess(
+            elapsed,
+            self.manager.SUDO_TIMEOUT,
+            "the localised re-prompt was not recognised, so the read"
+            " waited out the deadline",
+        )
+        self.assert_child_reaped(stub)
+
+    def test_a_marker_like_phrase_in_the_output_is_not_an_incorrect_password(
+        self,
+    ):
+        stub = StubSpawn(MARKER_IN_OUTPUT_STUB)
+
+        result, elapsed = self.run_sudo(
+            stub, ("chmod", "u=rwx", "try again.txt")
+        )
+
+        self.assertFalse(result["status"])
+        self.assertIn("cannot access", result["msg"])
+        self.assertNotEqual(result["msg"], tr("Password incorrecto"))
+        self.assertLess(elapsed, self.manager.SUDO_TIMEOUT + 5.0)
+        self.assert_child_reaped(stub)
+
+    def test_the_prompt_line_printed_by_a_command_is_not_a_rejection(self):
+        stub = StubSpawn(PROMPT_IN_OUTPUT_STUB)
+
+        result, _ = self.run_sudo(
+            stub, ("chmod", "u=rwx", "[sudo] password for tester: ")
+        )
+
+        self.assertFalse(result["status"])
+        self.assertIn("cannot access", result["msg"])
+        self.assertNotEqual(result["msg"], tr("Password incorrecto"))
+        self.assert_child_reaped(stub)
+
+    def test_a_child_that_ignores_sigterm_is_still_stopped(self):
+        stub = StubSpawn(STUBBORN_STUB)
+        self.manager.SUDO_TIMEOUT = 1.0
+        self.manager.SUDO_KILL_GRACE = 0.5
+
+        result, elapsed = self.run_sudo(stub)
+
+        self.assertFalse(result["status"])
+        self.assertLess(
+            elapsed,
+            self.manager.SUDO_TIMEOUT
+            + self.manager.SUDO_KILL_GRACE
+            + 5.0,
+            "a child that ignores SIGTERM outlived the kill grace",
+        )
+        self.assert_child_reaped(stub)
+
+    def test_a_spawn_raising_oserror_closes_every_descriptor(self):
+        before = self.open_fds()
+        if before is None:
+            self.skipTest("/proc/self/fd is not available")
+
+        def spawn(cmd, **kwargs):
+            raise OSError(13, "Permission denied")
+
+        result = self.manager.run_with_sudo(
+            ["true"], PASSWORD, spawn=spawn
+        )
+
+        self.assertEqual(result["status"], False)
+        self.assertIn("Permission denied", result["msg"])
+        self.assertEqual(
+            self.open_fds(), before, "the pty descriptors were leaked"
+        )
+
+    def test_a_spawn_raising_another_error_closes_every_descriptor(self):
+        before = self.open_fds()
+        if before is None:
+            self.skipTest("/proc/self/fd is not available")
+
+        def spawn(cmd, **kwargs):
+            raise Exception("spawn exploded")
+
+        result = self.manager.run_with_sudo(
+            ["true"], PASSWORD, spawn=spawn
+        )
+
+        self.assertEqual(result["status"], False)
+        self.assertIn("spawn exploded", result["msg"])
+        self.assertEqual(
+            self.open_fds(), before, "the pty descriptors were leaked"
+        )
 
     def test_the_password_never_reaches_the_argument_vector(self):
         stub = StubSpawn(SUCCESS_STUB)

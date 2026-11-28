@@ -13,6 +13,7 @@ import shutil
 import pwd
 import grp
 import stat
+import re
 import os
 import gi
 from gi.repository import Gio, Gtk, GLib
@@ -25,18 +26,19 @@ class File_manager:
     # A sudo that keeps re-prompting never closes the pty, so the read needs
     # a deadline: `SUDO_TIMEOUT` bounds every wait for output, and a child
     # that exceeds it is terminated instead of hanging the caller thread.
-    # A wrong password is caught by its markers within milliseconds, so this
+    # A wrong password is caught by its re-prompt within milliseconds, so this
     # deadline is only the last-resort guard against a stuck sudo. It must stay
     # generous: killing a legitimate silent `chown -R` halfway leaves the tree
     # half-changed, which is worse than waiting for a real command to finish.
     SUDO_TIMEOUT = 300.0
     SUDO_KILL_GRACE = 5.0
     SUDO_READ_CHUNK = 1024
-    WRONG_PASSWORD_MARKERS = (
-        "incorrect password",
-        "no password was provided",
-        "try again",
-    )
+    # sudo asks for the password once, and asks again after rejecting it. The
+    # prompt is recognised by its own shape, never by a phrase a command could
+    # print, and `SUDO_CHILD_LOCALE` pins the child locale so this line is the
+    # untranslated message whatever locale the user runs the application in.
+    SUDO_PROMPT = re.compile(r"\[sudo\] password for [^\n:]*: ")
+    SUDO_CHILD_LOCALE = {"LC_ALL": "C", "LANG": "C", "LANGUAGE": "C"}
 
     def __init__(self):
         self.STOP_PROCESS = False
@@ -461,46 +463,87 @@ class File_manager:
         Run `argv` under sudo, writing the password to a pty.
 
         The password is never part of the command line nor of a shell
-        string, so it cannot be exposed in the process list. A wrong
-        password makes sudo print "Sorry, try again" and re-prompt instead
-        of closing the pty, so the output is read with a deadline: the child
-        is terminated when it expires and the pty is always closed and the
-        child reaped.
+        string, so it cannot be exposed in the process list, and the pty echo
+        is off so it never comes back in the output. A wrong password makes
+        sudo ask for it again instead of closing the pty, so the read stops
+        on that second prompt; every other wait is bounded by `SUDO_TIMEOUT`
+        and the child is always reaped. Both pty descriptors are closed on
+        every path, including a `spawn` that never starts.
         """
         import pty
 
         spawn = spawn or subprocess.Popen
         master_fd, slave_fd = pty.openpty()
-        self.disable_password_echo(slave_fd)
 
         try:
-            process = spawn(
-                ["sudo", "-S", "-k", "--"] + [str(part) for part in argv],
-                stdin=slave_fd,
-                stdout=slave_fd,
-                stderr=slave_fd,
-                text=True,
+            try:
+                self.disable_password_echo(slave_fd)
+                process = spawn(
+                    ["sudo", "-S", "-k", "--"]
+                    + [str(part) for part in argv],
+                    stdin=slave_fd,
+                    stdout=slave_fd,
+                    stderr=slave_fd,
+                    text=True,
+                    env=self.sudo_child_env(),
+                )
+            except Exception as error:
+                # Any failure to start is reported, never raised, and still
+                # leaves no descriptor behind.
+                return {"status": False, "msg": str(error)}
+            finally:
+                # The child holds its own copy of the slave now. This copy is
+                # closed here exactly once: keeping it open would stop the
+                # master read from ever seeing EOF.
+                self.close_descriptor(slave_fd)
+
+            output, rejected = self.answer_password(
+                master_fd, process, passwd
             )
-        except OSError as error:
-            os.close(master_fd)
-            return {"status": False, "msg": str(error)}
+
+            return self.sudo_result(process.returncode, output, rejected)
         finally:
-            os.close(slave_fd)
+            self.close_descriptor(master_fd)
 
-        output = ""
+    def answer_password(self, master_fd: int, process, passwd: str) -> tuple:
+        """
+        Write the password and read until the child ends or rejects it.
 
+        The child is reaped here, so a rejected password, a stuck child and
+        a clean exit all leave no zombie behind.
+        """
         try:
             try:
                 os.write(master_fd, (passwd + "\n").encode())
             except OSError:
                 pass
 
-            output = self.read_sudo_output(master_fd, process)
+            return self.read_sudo_output(master_fd, process)
         finally:
             self.reap_process(process)
-            os.close(master_fd)
 
-        return self.sudo_result(process.returncode, output)
+    @staticmethod
+    def close_descriptor(fd: int) -> None:
+        """Close `fd`, ignoring a descriptor that is already gone."""
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+    def sudo_child_env(self) -> dict:
+        """
+        Environment of the sudo child: this process's, with a fixed locale.
+
+        sudo translates its own messages in 34 locales, so a prompt-based
+        detection would need a table of them. Instead the child runs with an
+        untranslated locale (`LC_ALL` outranks every other locale variable)
+        and sudo's prompt is the same English line everywhere. The password
+        is never part of this environment.
+        """
+        env = dict(os.environ)
+        env.update(self.SUDO_CHILD_LOCALE)
+
+        return env
 
     def disable_password_echo(self, slave_fd: int) -> None:
         """
@@ -519,13 +562,14 @@ class File_manager:
             # Without a termios layer the read is still bounded below.
             pass
 
-    def read_sudo_output(self, master_fd: int, process) -> str:
+    def read_sudo_output(self, master_fd: int, process) -> tuple:
         """
         Read the child output until it ends, it stalls or it re-prompts.
 
         Every wait for output is bounded by `SUDO_TIMEOUT`, and a password
         re-prompt stops the read at once instead of waiting for input that
-        will never be written.
+        will never be written. Returns the decoded output and whether sudo
+        had already rejected the password.
         """
         import select
 
@@ -554,19 +598,28 @@ class File_manager:
                 break
 
             collected += chunk
+            output = collected.decode("utf-8", errors="replace")
 
-            if self.answered_wrong_password(
-                collected.decode("utf-8", errors="replace")
-            ):
-                break
+            if self.answered_wrong_password(output):
+                return output, True
 
-        return collected.decode("utf-8", errors="replace")
+        return collected.decode("utf-8", errors="replace"), False
 
     def answered_wrong_password(self, output: str) -> bool:
-        """True when sudo already said the password was rejected."""
-        lowered = output.lower()
+        """
+        True when sudo already asked for the password again.
 
-        return any(marker in lowered for marker in self.WRONG_PASSWORD_MARKERS)
+        sudo writes its prompt before reading the password and writes it
+        again after rejecting it, so the rejection is a second prompt at the
+        very end of the output: sudo is waiting for input, so nothing
+        follows it. Command output that merely mentions a phrase sudo also
+        uses, or even a command that prints a prompt-shaped line of its own,
+        does not end that way, so neither can stop a running command nor turn
+        a finished command into a wrong password.
+        """
+        prompts = list(self.SUDO_PROMPT.finditer(output))
+
+        return len(prompts) > 1 and output.endswith(prompts[-1].group(0))
 
     def reap_process(self, process) -> None:
         """
@@ -586,12 +639,14 @@ class File_manager:
         else:
             process.wait()
 
-    def sudo_result(self, returncode: int | None, output: str) -> dict:
+    def sudo_result(
+        self, returncode: int | None, output: str, rejected: bool = False
+    ) -> dict:
         """Map the child result to the outcome the caller already shows."""
         if returncode == 0:
             return {"status": True, "msg": True}
 
-        if self.answered_wrong_password(output):
+        if rejected:
             return {"status": False, "msg": _("Password incorrecto")}
 
         return {
