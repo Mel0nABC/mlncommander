@@ -64,6 +64,23 @@ S15. From non-blocking finding R2-001: the compression password read must not bl
      forever without posting a result to the queue; the documented contract must
      match what the code does on every exit path.
 
+S16. Attribution of escalated R1-001: `utilities/remove.py:81-82` resets a shared
+     `stop_deleting` flag before starting a new deletion while an older worker is
+     never joined and still polls that flag. Cancelling a large deletion and then
+     deleting anything else must not let the cancelled worker keep unlinking, and
+     must not let it finish the wrong dialog.
+
+S17. Attribution of escalated R4-DOWNLOAD-RACE: the download path in
+     `views/mlncommander_explorer.py` checks existence on the main loop and writes
+     from a worker thread, and on failure unlinks the destination it did not
+     create. Two drops of the same filename must not interleave one file, and a
+     failed worker must not delete a completed file written by another.
+
+S18. Attribution of escalated R3-001: `utilities/file_manager.py` writes the sudo
+     password once to a pty and then reads until EOF with no deadline, so a wrong
+     password makes sudo re-prompt and the read blocks forever. A wrong password
+     must end with the visible "Password incorrecto" outcome in bounded time.
+
 ## Tasks
 
 | ID | Task | Specs | Route | Commit |
@@ -79,6 +96,9 @@ S15. From non-blocking finding R2-001: the compression password read must not bl
 | T9 | Move properties scans off GTK main thread without worker GTK access | S9, S10 | scoped worker | `32be48a` |
 | T10 | Stop the permissions poller on early close without stranding a non-daemon thread | S9, S11, S12 | scoped worker | `c28d658`, `9065656` |
 | T11 | Close the actionable review findings without touching delivery | S9, S13-S15 | scoped worker | `bb72412` |
+| T12 | Per-deletion cancel token instead of a shared reset flag | S9, S16 | scoped worker | pending |
+| T13 | Download to an exclusive destination without deleting another worker's file | S9, S17 | scoped worker | pending |
+| T14 | Bounded sudo password read with a real wrong-password outcome | S9, S18 | scoped worker | pending |
 
 ### Delivery shape
 
@@ -292,3 +312,18 @@ progress signal patched away, the slow-but-progressing copy is reported stalled
 
 Evidence: `pytest -o addopts="" -q` -> 48 passed, 12 subtests; headless
 `unittest discover -s test` -> Ran 47, OK (skipped=6).
+
+### Attribution of the escalated findings (2026-11-28)
+
+Read-only attribution against base b3534e6. All three are candidate-caused:
+
+- R1-001: base went straight from the confirmation to the worker with no reset;
+  the branch added `stop_deleting = False` before spawning, so a cancelled worker
+  can be revived by the next deletion.
+- R4-DOWNLOAD-RACE: base downloaded inside the main-loop callback, so it could not
+  interleave. Moving the transfer to a thread turned the pre-existing check into a
+  real race, and the failure branch unlinks a file the worker may not own.
+- R3-001: base piped the password into `sudo -S`, which gave sudo EOF and failed
+  fast; the pty rewrite keeps the pty open, so a re-prompt blocks forever.
+- The stale location the review reported for R4-DOWNLOAD-RACE is
+  `views/mlncommander_explorer.py:719,745-750,761,763-764`.
