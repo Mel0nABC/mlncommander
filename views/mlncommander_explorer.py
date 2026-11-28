@@ -4,12 +4,15 @@
 from utilities.i18n import _
 from utilities.safe_path import safe_child, sanitize_download_name
 from views.pop_up_windows.contextual_menu import ContextBox
-from utilities.file_manager import File_manager
+from utilities.file_manager import File_manager, Progressive_listing
 from utilities.log_manager import LogManager
 from icons.icon_manager import IconManager
 from utilities.access_control import AccessControl
 from controls.actions import Actions
 from utilities.my_watchdog import My_watchdog
+from views.properties.mlncommander_information import (
+    Main_thread_dispatcher,
+)
 from pathlib import Path
 import shutil
 import threading
@@ -51,6 +54,8 @@ class Explorer(Gtk.ColumnView):
         self.COUNT_RST_TIME = 5000
         self.search_str_entry = None
         self.store = None
+        self.progressive_listing = None
+        self.listing_dispatcher = None
         self.img_box = None
         self.click_handler = 0
         self.background_list = self.get_last_child()
@@ -197,6 +202,16 @@ class Explorer(Gtk.ColumnView):
 
         self.activate_gesture_click_label_right_click(None, self)
 
+        # A column view that is going away must stop its enrichment at once,
+        # so no queued batch can outlive the widgets it binds to.
+        self.connect("destroy", self.on_destroy)
+
+    def on_destroy(self, widget: Gtk.Widget) -> None:
+        """
+        Stop the background listing of a view that is being destroyed.
+        """
+        self.stop_progressive_listing()
+
     def setup(
         self,
         signal: Gtk.SignalListItemFactory,
@@ -302,7 +317,6 @@ class Explorer(Gtk.ColumnView):
             item = cell.get_item()
             if item:
                 main_box = cell.get_child()
-                value = item.get_property(property_name)
                 if property_name == "type_str":
                     if item.type == "DIR":
                         pintable = self.icon_manager.get_folder_icon(
@@ -318,6 +332,10 @@ class Explorer(Gtk.ColumnView):
                     image.set_hexpand(True)
                     image.set_from_paintable(pintable)
                 else:
+                    # The fields of a row are plain attributes, not GObject
+                    # properties: one entry needs nine of them and a property
+                    # write is what made a large directory slow (S24).
+                    value = getattr(item, property_name)
                     label = main_box.get_first_child()
                     label.set_text(str(value))
                     label.set_hexpand(True)
@@ -355,10 +373,14 @@ class Explorer(Gtk.ColumnView):
         if self.selection:
             self.selection.unselect_all()
 
+        # Leaving this directory stops its enrichment before any of its rows
+        # can reach the model that replaces them.
+        self.stop_progressive_listing()
+
         if store:
             self.store = store
         else:
-            self.store = File_manager().get_path_list(path)
+            self.store = self.start_progressive_listing(path)
             if self.actual_path != path:
                 self.start_watchdog(path, self)
 
@@ -375,6 +397,65 @@ class Explorer(Gtk.ColumnView):
         self.sort_model = Gtk.SortListModel.new(self.store, self.sorter)
         self.selection = Gtk.MultiSelection.new(self.sort_model)
         self.set_model(self.selection)
+
+        # The names of phase one are on screen from here on: the metadata of
+        # the rest of the directory arrives in batches from a worker thread.
+        if self.progressive_listing is not None:
+            self.progressive_listing.start()
+
+    def start_progressive_listing(self, path: Path) -> Gio.ListStore:
+        """
+        Build the names-only view of `path` and queue its enrichment
+        (S25). Must run on the main thread: it creates the rows.
+        """
+        dispatcher = Main_thread_dispatcher()
+        apply_batch = self.apply_metadata_batch
+        listing = Progressive_listing(
+            path, lambda batch: dispatcher.post(apply_batch, batch)
+        )
+        store = listing.build()
+
+        if not store:
+            dispatcher.invalidate()
+            return Gio.ListStore.new(File_or_directory_info)
+
+        self.listing_dispatcher = dispatcher
+        self.progressive_listing = listing
+
+        return store
+
+    def stop_progressive_listing(self) -> None:
+        """
+        Stop the enrichment of the previous directory, and drop anything it
+        has already queued for the main context.
+        """
+        if self.progressive_listing is not None:
+            self.progressive_listing.cancel()
+            self.progressive_listing = None
+
+        if self.listing_dispatcher is not None:
+            self.listing_dispatcher.invalidate()
+            self.listing_dispatcher = None
+
+    def apply_metadata_batch(self, batch: list) -> None:
+        """
+        Apply one enriched batch. Main thread only: the worker hands over
+        plain metadata, never a Gtk object nor a row it has touched.
+        """
+        for row, metadata in batch:
+            row.apply_metadata(metadata)
+
+        # A cell is bound once, so a row whose values just changed has to be
+        # handed to the view again: replacing the current rows with
+        # themselves rebinds the visible cells and re-sorts with the enriched
+        # values, without bringing back a row a search has filtered out.
+        store = self.store
+        if store is None:
+            return
+
+        count = store.get_n_items()
+        if count:
+            store.splice(0, count, [store[index] for index in range(count)])
 
     def start_watchdog(self, path: Path, explorer: "Explorer") -> None:
         """

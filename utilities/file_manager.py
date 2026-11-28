@@ -2,11 +2,15 @@
 #
 # SPDX-License-Identifier: MIT
 from utilities.i18n import _
-from entity.file_or_directory_info import File_or_directory_info
+from entity.file_or_directory_info import (
+    File_or_directory_info,
+    read_entry_metadata,
+)
 from entity.properties_enty import PropertiesEnty
 from multiprocessing import Queue
-from threading import Thread
+from threading import Event, Thread
 from queue import Empty
+from time import monotonic
 import subprocess
 from pathlib import Path
 import shutil
@@ -19,6 +23,149 @@ import gi
 from gi.repository import Gio, Gtk, GLib
 
 gi.require_version("Gtk", "4.0")
+
+
+class Progressive_listing:
+    """
+    Names-first listing of one directory, with its metadata filling in later.
+
+    Phase one (`build`) runs on the main thread and reads only names and
+    directory entry types, so the rows that fit on screen can paint at once.
+    Phase two (`enrich`) runs in a worker thread, reads each entry's metadata
+    without following its symlink and hands ready rows to `publish` in bounded
+    batches. `publish` is the only thing the worker calls, so it must be safe
+    to call from another thread (the explorer passes its main-context
+    dispatcher).
+
+    Cancelling stops the walk at the next entry and is permanent: a cancelled
+    listing never publishes again, so a directory the user already left can
+    never touch the model of the one that replaced it.
+    """
+
+    # Bound for one delivery: at most this many rows, or whatever is ready
+    # after this long, so the main loop never waits for a whole directory.
+    BATCH_SIZE = 100
+    BATCH_INTERVAL = 0.05
+
+    def __init__(self, path: Path, publish) -> None:
+        self.path = Path(path)
+        self.publish = publish
+        self.store = None
+        # (row, dir entry, path) for the entries whose metadata is still
+        # pending. The worker reads nothing from the GObject: the path it
+        # needs travels beside the row.
+        self.entries = []
+        self.stop_event = Event()
+        self.thread = None
+
+    def build(self):
+        """
+        Phase one: list the names of `path` and fill the store from them.
+
+        Returns the store, or False when the directory cannot be read, the
+        same answer `get_path_list` gives.
+        """
+        try:
+            scanned_entries = []
+
+            with os.scandir(self.path) as scanned:
+                for entry in scanned:
+                    is_directory = entry.is_dir(follow_symlinks=False)
+                    scanned_entries.append(
+                        (
+                            1 if is_directory else 2,
+                            entry.name.lower(),
+                            entry,
+                            is_directory,
+                        )
+                    )
+
+            # The initial order is the name order of the blocking listing:
+            # directories first, then files, both by lower-case name. Sorting
+            # the names before the rows exist keeps this off the rows.
+            scanned_entries.sort(key=lambda item: (item[0], item[1]))
+
+            store = Gio.ListStore.new(File_or_directory_info)
+
+            if not self.path == Path("/"):
+                back_row = File_or_directory_info(path="..")
+                back_row.type = "BACK"
+                back_row.size = ".."
+                back_row.date_created_str = ".."
+                back_row.permissions = ".."
+
+                store.append(back_row)
+
+            entries = []
+
+            for _group, _lower_name, entry, is_directory in scanned_entries:
+                row = File_or_directory_info(
+                    path=entry.path, names_only=True
+                )
+                row.is_directory = is_directory
+                row.type = "DIR" if is_directory else "FILE"
+                entries.append((row, entry, row.path_file))
+                store.append(row)
+
+        except OSError as e:
+            print(e)
+            return False
+
+        self.store = store
+        self.entries = entries
+        return store
+
+    def start(self) -> None:
+        """
+        Start phase two in a worker thread.
+
+        Main thread only: the worker never touches Gtk nor the rows, it only
+        calls `publish`, which hands them to the main context.
+        """
+        if self.thread is not None or not self.entries:
+            return
+
+        self.thread = Thread(target=self.enrich, daemon=True)
+        self.thread.start()
+
+    def enrich(self) -> None:
+        """
+        Publish the pending metadata in bounded batches. Worker thread.
+        """
+        batch = []
+        last = monotonic()
+
+        for row, entry, entry_path in self.entries:
+            if self.stop_event.is_set():
+                return
+
+            try:
+                metadata = read_entry_metadata(entry_path, entry)
+            except OSError:
+                # The entry vanished between the two passes: keep the row as
+                # phase one painted it instead of failing the listing.
+                continue
+
+            batch.append((row, metadata))
+            now = monotonic()
+
+            if (
+                len(batch) >= self.BATCH_SIZE
+                or now - last >= self.BATCH_INTERVAL
+            ):
+                if self.stop_event.is_set():
+                    return
+
+                self.publish(batch)
+                batch = []
+                last = now
+
+        if batch and not self.stop_event.is_set():
+            self.publish(batch)
+
+    def cancel(self) -> None:
+        """Stop the enrichment; the listing never publishes afterwards."""
+        self.stop_event.set()
 
 
 class File_manager:
