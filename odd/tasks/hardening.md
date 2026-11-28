@@ -108,6 +108,37 @@ After the move, in the new location:
 4. RDD stays on: the pre-delivery guard blocks a push or PR for this range until
    a native review resolves or the switch is turned off explicitly.
 
+## Open review transaction (2026-11-28)
+
+`review-985d60af464539ad` is **open**, not approved and not closed.
+
+- Target `sha256:5c653a22f0a487fed94859d74e4ce25e38ff0cfe3a82a915d024553e17abbb7b`,
+  tier high, correction budget 200 (untouched), state `reviewing`,
+  `generation: 1`, authority revision `sha256:46589662d0182109281a91ee658f705459b560d2e9db672b7e53c7e6390d703b`.
+- Consent was granted by the user for this exact target.
+- The provider CLI relayed that consent and created the lineage, because the Pi
+  facade could not: `gentle_review` start returned `provider-unavailable` while
+  the provider itself emitted a valid `gentle-ai.review-integration.consent/v3`
+  envelope. Driving the provider's own printed invocation worked.
+- The four reviewers then ran on `deepseek/deepseek-flash` (risk, resilience,
+  readability, reliability; 4 model runs, roughly 0.26 USD total, 131-300 s each).
+  Submission failed with `native-operation-failed`, `submitted_reviewers: 0`,
+  `mutation_outcome: unknown`.
+- One STATUS reconciliation confirms nothing was admitted: action is still
+  `collect` with the same four slots. The capture is not replayed, per policy.
+- Consequence: the reviewer findings were produced but never recorded, so there
+  is no verdict to relay. The delivery gate stays closed.
+
+### Unblocking options
+
+1. Relaunch the group capture once, knowingly paying for four more model runs,
+   if the facade defect is fixed first. Ask before doing it.
+2. `gentle-ai review mode disable` for this clone, then deliver under ordinary
+   repository policy with the gate explicitly off.
+3. `reset`/`abandon` the lineage, which needs explicit user authorization and a
+   fresh native approval; the lineage is bound to the current workspace path and
+   will not resolve from the new one after the move.
+
 ## Log
 
 L1. "aplica todo lo que consideres"
