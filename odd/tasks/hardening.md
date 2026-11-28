@@ -554,3 +554,10 @@ is a mount change the user applies with root: `cache=strict,actimeo=30`.
 - Still open: a probe window stayed visible up to ~90 s before the close directive (now every probe
   destroys its window in a finally under a timeout); the pre-existing search abort on a huge
   directory; and the completion re-sort block of ~81 ms.
+
+### Real-use confirmation (2026-11-28)
+
+The user ran the published build (`main` at 4c1847d) and confirmed the result: entering
+/bin shows the names instantly and the metadata fills in about a second later. That
+closes S27/S28 in real use, beyond the probes: the listing paints from the names-only
+pass and the enriched values reach already bound cells without scrolling.
