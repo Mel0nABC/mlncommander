@@ -37,6 +37,11 @@ S8. Derived from table rows #10, #11 and #13 (accepted): every compression entry
 S9. Every fix ships with at least one runnable check that fails before it and passes
     after it, run through the public interface: `python -m unittest discover -s test`.
 
+S10. Follow-up from review table row #50: the properties view must not create or
+     mutate GTK widgets from background threads; background filesystem scans must
+     stop publishing UI updates after the properties window is closed. Preserve
+     the visible summary and per-path details.
+
 ## Tasks
 
 | ID | Task | Specs | Route | Commit |
@@ -48,7 +53,8 @@ S9. Every fix ships with at least one runnable check that fails before it and pa
 | T5 | Compression: always answer the queue, validate 7z, consistent binary | S8 | inline | `b763b7f` |
 | T6 | Reliability truths: atomic config, honest return values, log timestamps | S9 | inline | `b763b7f` |
 | T7 | Test suite: pure helpers plus regression tests | S9 | inline | `test: add regression suite` |
-| T8 | Project hygiene: tracked pyproject, pinned deps, dev requirements | S9 | inline | `chore: repair project hygiene` |
+| T8 | Project hygiene: tracked pyproject, pinned deps, dev requirements | S9 | inline | `f81cb2a` |
+| T9 | Move properties scans off GTK main thread without worker GTK access | S9, S10 | scoped worker | `32be48a` |
 
 ### Delivery shape
 
@@ -150,10 +156,43 @@ L4. Not applied, with reasons (all need a running GTK window to verify):
     - Explorer split into listing/watchdog/search/preview services (#28).
     - Single dialog base class replacing hand-rolled chrome and futures (#53).
     - `Gtk.MessageDialog` → `Gtk.AlertDialog` migration (#52).
-    - Properties polling thread that builds widgets off the main thread (#50).
+    - Properties polling thread that builds widgets off the main thread (#50):
+      applied as T9 for `Information`; `views/properties/mlncommander_permissions.py`
+      still spawns a sleeping thread that creates widgets and polls
+      `information.result_total_files` off the main thread. Same defect class,
+      separate follow-up task.
     - `time.sleep(0.1)` before the context-menu popup (#45): it may be a workaround
       for a GTK race, so removing it blind is not safe.
     - Accessibility pass on the path bar (#52/a11y), live language switching (#40).
     - Copy/move transaction journal with rollback (#12).
     - CI workflow and the full utility suite (#35, #36).
     - `action_keys` module-level double-press state (#32): it needs a class to move to.
+L5. "hay que continuar con los trabajos". Resumed from the saved hardening state;
+    baseline 23 tests pass on local ext4 and the GTK4 display is available. T9
+    reopens #50; the prior review lineage remains open and its failed capture
+    must not be replayed without fresh authorization.
+
+### T9 evidence (2026-11-28)
+
+Specs covered: S10; S9 through `test/test_properties_threads.py`.
+
+- `Main_thread_dispatcher` queues callables into the GLib main context and
+  refuses/drops delivery after `invalidate()`, so a closing window cannot touch
+  destroyed widgets.
+- `Properties_scanner` is filesystem-only and publishes progress/results through
+  the dispatcher; `File_manager.properties_path_list`/`properties_path` no longer
+  require a `Gtk.Label`, only an optional progress callback.
+- `Information` creates every widget, spinner and icon in the main context and
+  keeps real `threading.Thread` handles.
+- `views/properties/mlncommander_properties.py` calls `information.stop()` on
+  unrealize: shared stop flag plus dispatcher invalidation.
+- RED: the new test module cannot import `Main_thread_dispatcher` against the
+  pre-change tree (reproduced independently in a scratch copy of `HEAD`).
+- GREEN: `pytest -o addopts="" -q` → 33 passed, 12 subtests; `unittest discover`
+  in the venv → 32 tests OK; `compileall` OK.
+- Display smoke (`DISPLAY=:0`, independent probe): summary `{folders, files,
+  total_size}` correct, both rows filled for a duplicated path, 0 widget
+  creations off the main thread, dispatcher dead after `stop()`, clean destroy.
+- Slice boundary: T9 is one commit (`32be48a`, 445 changed lines in the view);
+  the whole branch is past the ~400-line guidance, so publishing should be
+  chained per commit.
