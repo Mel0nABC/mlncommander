@@ -494,7 +494,7 @@ class File_manager:
         return {"status": True, "msg": True}
 
     def properties_path_list(
-        self, path_list: list[Path], loading_label: Gtk.Label
+        self, path_list: list[Path], progress_callback=None
     ) -> dict:
         folders = 0
         files = 0
@@ -503,7 +503,7 @@ class File_manager:
         for path in path_list:
             if self.STOP_PROCESS:
                 break
-            result = self.properties_path(path, loading_label)
+            result = self.properties_path(path, progress_callback)
 
             folders += result["folders"]
             files += result["files"]
@@ -511,7 +511,7 @@ class File_manager:
 
         return {"folders": folders, "files": files, "total_size": total_size}
 
-    def properties_path(self, path: Path, loading_label: Gtk.Label) -> dict:
+    def properties_path(self, path: Path, progress_callback=None) -> dict:
 
         if path.is_dir():
             folders = 0
@@ -521,7 +521,8 @@ class File_manager:
             for f in path.rglob("*"):
                 if self.STOP_PROCESS:
                     break
-                GLib.idle_add(loading_label.set_text, str(f.name))
+                if progress_callback is not None:
+                    progress_callback(str(f.name))
                 if f.is_file():
                     size += f.stat().st_size
                     files += 1
