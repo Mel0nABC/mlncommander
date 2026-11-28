@@ -4,19 +4,36 @@
 
 ## Features
 
-#### Unreleased
+#### V1.05
 
 - Drag and drop for local files copies instead of moving and deleting the source.
 - Cancelling a deletion or a transfer now actually stops it, and a cancelled
-  deletion no longer disables later ones.
+  deletion no longer disables later ones nor can be revived by the next one.
 - Renaming and creating refuse names that would leave the current directory;
   download names taken from a server header are sanitized.
 - Deleting a directory no longer follows symlinks into another tree.
 - Permission, ownership and mount commands run as an argument vector, without
-  a shell and without exposing a password on the command line.
+  a shell and without exposing a password on the command line. A wrong password
+  is reported in any language instead of hanging the window.
+- Downloads claim their destination exclusively, so two transfers of the same
+  name cannot share one file and a failed one cannot delete another's file.
+- A copy that stops responding reports it without deleting the destination.
 - Decompressing always reports a result, so the window cannot wait forever.
+- The properties window renders on the main thread only, stops its scans when it
+  closes, and can no longer leave a thread that keeps the application from
+  exiting.
 - The configuration file is written atomically.
 - Log entries carry the time they were written.
+- Copying to a network share no longer uses the sendfile path: 64 MiB to a CIFS
+  share went from 275 to 760 MB/s. The transfer window stops re-listing both
+  panels in a loop and refreshes each panel once per copy.
+- The transfer window reports a real rate in MiB/s instead of the size of one
+  update, and no longer shows negative numbers when the next file starts.
+- The explorer lists names first and fills size, date and permissions in the
+  background: on /usr/bin with 5159 entries the first paint went from 750 ms to
+  145 ms and the worst main-loop block from 690 ms to 7 ms.
+- AppImage: a reproducible, rootless build script; see the README.
+- Regression suite: 125 tests, runnable with `python -m unittest discover -s test`.
 
 #### V1.04
 
