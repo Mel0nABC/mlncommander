@@ -73,6 +73,41 @@ Large refactors from the review table that cannot be verified without a display
 (#28 Explorer split, #35 CI pipeline, #36 full suite, #40 live language switching)
 and the multi-day transaction journal (#12). Each is reported as remaining.
 
+## Resume after moving the worktree
+
+State at handoff (all of it is committed; the tree is clean):
+
+- Branch `feat/hardening`, base `b3534e67bf33fa163b60784a1712d5b3f17d8e22`,
+  HEAD `f81cb2ade12fb103810774accfcb0a54f1df91a3`.
+- Commits: `a98c2af` (T1-T3), `b763b7f` (T4-T6), `f81cb2a` (T7-T8).
+- Nothing pushed. `origin` is `git@github.com:Mel0nABC/mlncommander.git`.
+- `git fsck --no-dangling` clean. A verified full-history bundle was written to
+  `/tmp/mlncommander-hardening-20261128-1624.bundle` (9.4M); `/tmp` does not
+  survive a reboot, so copy it somewhere durable before moving.
+- `stash@{0}` exists but only holds a stale `controls/__pycache__/*.pyc`; it is
+  safe to drop.
+
+After the move, in the new location:
+
+1. Delete `venv/` (54M) and recreate it. The existing venv already has a stale
+   shebang pointing at `/home/mel0n/Downloads/mlncommander/venv/bin/python`,
+   so `venv/bin/pip` is broken today and will be broken after the move too:
+   `python -m venv venv && venv/bin/python -m pip install -r requirements.txt -r requirements-dev.txt`
+   PyGObject must come from the distribution, not from pip.
+2. `venv/bin/python -m pytest -q` → 23 passed is the expected baseline.
+3. Native review was never created. `gentle-ai review assess` reported risk
+   high / `reviewDue` true (`shell_process` signal in `utilities/compression.py`),
+   `inspect` returned `action: start` with lineage `review-94e650f78c167869` and
+   target `sha256:e3b7086d27cfbc3532d2a2dff49af24f4d501d33c15b05072697f1bd4e3321aa`,
+   but START failed three times with `native-operation-failed` /
+   `provider-unavailable`, `lineage_created: false`. Root cause: no `gentle-ai`
+   executable exists on this machine (`command -v gentle-ai` empty, nothing under
+   `~/.gentle-shell/agent/bin`, `~/.gentle-shell/bin` or `~/.gentle-shell/versions`).
+   The lineage id is bound to the old workspace path, so run `inspect` fresh at
+   the new path instead of reusing it.
+4. RDD stays on: the pre-delivery guard blocks a push or PR for this range until
+   a native review resolves or the switch is turned off explicitly.
+
 ## Log
 
 L1. "aplica todo lo que consideres"
