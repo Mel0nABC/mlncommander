@@ -139,7 +139,7 @@ S26. Sorting and the search mode must keep working while the metadata arrives, a
 | T15 | Catch a re-prompt in any locale without killing a running command | S9, S19 | scoped worker | `7a00656` |
 | T16 | Keep the user locale for privileged command output while sudo stays untranslated | S9, S20 | scoped worker | `7cde1b5` |
 | T17 | Make network copies fast: large buffer, throttled progress, one refresh | S9, S21-S23 | scoped worker | `36c0d25` |
-| T18 | Progressive listing: names first, metadata enriched in the background | S9, S24-S26 | scoped worker | pending |
+| T18 | Progressive listing: names first, metadata enriched in the background | S9, S24-S26 | scoped worker | `82c1173` |
 
 ### Delivery shape
 
@@ -495,3 +495,29 @@ is a mount change the user applies with root: `cache=strict,actimeo=30`.
 - `File_or_directory_info` per entry: about 0.9 ms, ~550 ms for the directory.
 - Conclusion: the lag is model construction on the main thread, not GTK drawing;
   `Gtk.ColumnView` already virtualises rows.
+
+### T18 evidence (2026-11-28)
+
+- /usr/bin with 5159 entries, three runs each, same probe against the base commit:
+  `Explorer.load_data` 673-709 ms -> 122-125 ms; entry to first paint 724-754 ms ->
+  143-145 ms. Phase one alone (scandir, name sort, 5160 rows) is 62 ms. Metadata
+  arrives in 52 batches with a worst main-loop block of 5.6-7.2 ms instead of one
+  690 ms block.
+- Phase one uses `DirEntry.is_dir(follow_symlinks=False)` with no stat, no compressed
+  probe and no permission lookup; phase two enriches from a daemon worker that
+  publishes plain dicts through the main-context dispatcher and is cancelled on
+  directory change or destroy.
+- Rows keep one GObject property (`path`, the one the selected-items views read); the
+  other nine fields are plain attributes, because nine property writes per row were
+  most of the model cost.
+- S25 is only partly met end to end: model construction is 62 ms, but the first paint
+  is about 143 ms because roughly 60 ms is the pre-existing per-visible-cell
+  `set_model`/setup cost, identical with 300 rows and with 5160 rows. Reaching "low
+  tens of ms" needs that cell setup refactored, which is a separate item.
+- Pre-existing defect found and NOT caused by this change (reproduced on the base
+  commit): filtering a 5160-row store attached to a `Gtk.ColumnView` aborts GTK in
+  `controls/action_keys.py::find_name_path` (`gtklistitemmanager.c:1039`). So "type
+  in the search bar on a huge directory" could not be verified end to end; the model
+  rule is pinned by a test instead. Worth its own task.
+- Evidence: `pytest -o addopts="" -q` -> 107 passed, 23 subtests; headless
+  `unittest discover -s test` -> Ran 106, OK (skipped=6).
