@@ -45,6 +45,7 @@ class Remove:
                  intentar eliminar la ubicacion seleccionada"""
                 ),
             )
+            return
 
         selected_items = explorer_src.get_selected_items_from_explorer()[1]
 
@@ -76,6 +77,9 @@ class Remove:
         )
         if not response:
             return
+
+        # A previous cancellation must not disable this deletion too
+        self.stop_deleting = False
 
         self.thread_update_deleting = threading.Thread(
             target=self.delete_now,
@@ -141,6 +145,15 @@ class Remove:
 
                 GLib.idle_add(self.dialog_deleting.update_labels, item)
 
+                # A symlink must be removed as a link. Following it would
+                # delete the contents of whatever it points at.
+                if item.is_symlink():
+                    try:
+                        item.unlink()
+                    except Exception as e:
+                        self.show_delete_error(parent, "archivo", e)
+                    continue
+
                 if item.exists():
                     if item.is_dir():
                         try:
@@ -154,28 +167,13 @@ class Remove:
                                 )
                             item.rmdir()
                         except Exception as e:
-                            print(f"Error al eliminar directorio ❌ \n{e}")
-                            GLib.idle_add(
-                                self.action.show_msg_alert,
-                                parent,
-                                _(
-                                    f"Error al eliminar directorio ❌ \n{e}"  # noqa : E501
-                                ),
-                            )
+                            self.show_delete_error(parent, "directorio", e)
 
                     else:
                         try:
                             item.unlink()
                         except Exception as e:
-
-                            print(f" Error al eliminar archivo ❌\n{e}")
-                            GLib.idle_add(
-                                self.action.show_msg_alert,
-                                parent,
-                                _(
-                                    f"Error al eliminar archivo ❌\n{e}"  # noqa : E501
-                                ),
-                            )
+                            self.show_delete_error(parent, "archivo", e)
 
         delete_worker(selected_items, explorer_src, explorer_dst, parent)
         for item in selected_items:
@@ -185,6 +183,22 @@ class Remove:
         GLib.idle_add(
             self.action.set_explorer_to_focused, explorer_src, parent
         )  # noqa : F501
+
+    def show_delete_error(
+        self,
+        parent: Gtk.ApplicationWindow,
+        kind: str,
+        error: Exception,
+    ) -> None:
+        """
+        Report a failed deletion without leaking an untranslatable message
+        """
+        print(f"Error al eliminar {kind}: {error}")
+        GLib.idle_add(
+            self.action.show_msg_alert,
+            parent,
+            f"{_('Error al eliminar')} {kind}:\n{error}",
+        )
 
     def stop_remove_dialog(
         self, explorer_src: Explorer, explorer_dst: Explorer

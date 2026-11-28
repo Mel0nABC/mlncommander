@@ -154,8 +154,7 @@ class MyCopyMove:
         self.progress_on = False
         if not result:
             self.stop_all = True
-            self.thread_copy.terminate()
-            self.q.put({"ok": True, "error": "Se canceló el proceso"})
+            self.cancel_current_copy()
 
     def iterate_folders(
         self,
@@ -349,6 +348,42 @@ class MyCopyMove:
         response = await self.overwrite_response.wait_response_async()
         return response
 
+    def cancel_current_copy(self) -> None:
+        """
+        Ask the running copy to stop.
+
+        threading.Thread cannot be killed: cancellation is cooperative
+        through stop_all, and a caller blocked on the queue is released
+        with an explicit cancelled result instead of a fake success.
+        """
+        if self.q is None:
+            return
+
+        try:
+            self.q.put({"ok": False, "error": None, "cancelled": True})
+        except Exception as e:
+            print(f"No se pudo notificar la cancelación: {e}")
+
+    def wait_copy_result(self) -> dict | None:
+        """
+        Read the copy worker result without ever blocking forever.
+
+        Returns None when the worker died without posting a result, so
+        the caller always ends up with a user-visible outcome.
+        """
+        while True:
+            try:
+                return self.q.get(timeout=0.2)
+            except Empty:
+                if self.stop_all:
+                    return None
+
+                if self.thread_copy is None or not self.thread_copy.is_alive():
+                    try:
+                        return self.q.get(timeout=0.2)
+                    except Empty:
+                        return None
+
     def copy_file(
         self,
         src_info: Path,
@@ -358,26 +393,29 @@ class MyCopyMove:
         copies files from a src to its dst, returns true if
         copied, false otherwise.
         """
-        try:
-            self.q = Queue()
-            self.thread_copy = threading.Thread(
-                target=self.copy_file_worker, args=(src_info, dst_info, self.q)
+        self.q = Queue()
+        self.thread_copy = threading.Thread(
+            target=self.copy_file_worker, args=(src_info, dst_info, self.q)
+        )
+        self.thread_copy.start()
+
+        msg = self.wait_copy_result()
+
+        if msg is None:
+            GLib.idle_add(
+                self.action.show_msg_alert,
+                self.parent,
+                _("No se pudo completar la copia del archivo."),
             )
-            self.thread_copy.start()
-            msg = self.q.get()
-        except Empty:
-            if self.thread_copy.exitcode == 0 and dst_info.exists():
-                return True
-            else:
-                if not self.thread_copy.exitcode == -15:
-                    GLib.idle_add(
-                        self.action.show_msg_alert,
-                        self.parent,
-                        f"{_("Error al copiar:")} {self.thread_copy.exitcode}",
-                    )
-                if dst_info.exists():
-                    dst_info.unlink()
-                return False
+            if dst_info.exists():
+                dst_info.unlink()
+            return False
+
+        # A cancelled copy is not an error: silence is the expected outcome
+        if msg.get("cancelled"):
+            if dst_info.exists():
+                dst_info.unlink()
+            return False
 
         if msg["ok"]:
             if self.action_copy:
@@ -494,11 +532,15 @@ class MyCopyMove:
         When you overwrite, it renames the old file until
         the new one is copied successfully.
         """
-        dst_old_name = f"{dst_info}.old"
-        dst_old_file = Path(dst_old_name)
-        if dst_old_file.exists():
-            os.remove(dst_old_file)
-        os.rename(dst_info, dst_old_name)
+        # A pre-existing `<name>.old` belongs to the user: never delete it
+        dst_old_file = Path(f"{dst_info}.old")
+        counter = 1
+
+        while dst_old_file.exists():
+            dst_old_file = Path(f"{dst_info}.old.{counter}")
+            counter += 1
+
+        os.rename(dst_info, dst_old_file)
 
         result = self.copy_file(src_info, dst_info)
 
@@ -624,7 +666,8 @@ class MyCopyMove:
                             self.showed_msg_network_problem = True
                         else:
                             self.showed_msg_network_problem = False
-                        self.thread_copy.terminate()
+                        self.stop_all = True
+                        self.cancel_current_copy()
                         if not src_store:
                             GLib.idle_add(
                                 self.explorer_src.load_new_path, Path("/")

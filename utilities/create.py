@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: MIT
 from __future__ import annotations
 from utilities.i18n import _
+from utilities.safe_path import safe_child
 from controls.actions import Actions
 from pathlib import Path
 from views.pop_up_windows.create_dir_window import CreateDirWindow
@@ -67,14 +68,18 @@ class Create:
 
         create_dir = CreateDirWindow(parent, explorer_dst)
         response = await create_dir.wait_response_async()
-        dst_dir = Path(f"{explorer_dst.actual_path}/{response}")
 
-        if not response:
-            return
-
-        if explorer_dst.actual_path == dst_dir or not response.strip():
+        if not response or not str(response).strip():
             self.action.show_msg_alert(
                 parent, _("Debes introducir algún nombre válido.")
+            )
+            return
+
+        dst_dir = safe_child(explorer_dst.actual_path, response)
+
+        if dst_dir is None:
+            self.action.show_msg_alert(
+                parent, _("El nombre no es válido.")
             )
             return
 
@@ -84,10 +89,12 @@ class Create:
             )
             return
 
-        if dst_dir.name == "None":
+        try:
+            dst_dir.mkdir()
+        except OSError as e:
+            self.action.show_msg_alert(parent, f"{e}")
             return
 
-        dst_dir.mkdir()
         if dst_dir.exists():
             explorer_dst.insert_log_line("CREATED", dst_dir, None)
             explorer_dst.load_new_path(explorer_dst.actual_path)

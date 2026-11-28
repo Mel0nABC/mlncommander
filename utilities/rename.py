@@ -2,6 +2,7 @@
 #
 # SPDX-License-Identifier: MIT
 from utilities.i18n import _
+from utilities.safe_path import safe_child
 from controls.actions import Actions
 from views.mlncommander_explorer import Explorer
 from pathlib import Path
@@ -61,14 +62,23 @@ class Rename_Logic:
                             )
 
     def rename(self, path_src: Path, new_name: str) -> dict:
-        new_path = Path(f"{path_src.parent}/{new_name}")
+        new_path = safe_child(path_src.parent, new_name)
+
+        if new_path is None:
+            return {"status": False, "msg": _("El nombre no es válido")}
+
+        if new_path == path_src:
+            return {"status": True, "msg": "ok"}
+
         if new_path.exists():
             return {"status": False, "msg": _("El nombre destino, ya existe")}
 
         try:
             os.rename(path_src, new_path)
-        except Exception as e:
-            return {"status": False, "msg": e}
+        except OSError as e:
+            return {"status": False, "msg": str(e)}
 
         if new_path.exists():
             return {"status": True, "msg": "ok"}
+
+        return {"status": False, "msg": _("No se pudo renombrar")}

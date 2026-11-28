@@ -87,8 +87,17 @@ class NewFile:
             doc = OpenDocumentSpreadsheet()
             doc.save(path)
 
+        if not path.exists():
+            # An unknown extension used to report success without creating
+            # anything: an empty file honours the request instead
+            try:
+                path.touch()
+            except OSError as e:
+                self.action.show_msg_alert(self.win, f"{e}")
+                return False
+
         if path.exists():
             self.explorer_src.insert_log_line("CREATED", path, None)
             return True
 
-        return True
+        return False
