@@ -4,6 +4,20 @@
 
 ## Features
 
+#### Unreleased
+
+- Drag and drop for local files copies instead of moving and deleting the source.
+- Cancelling a deletion or a transfer now actually stops it, and a cancelled
+  deletion no longer disables later ones.
+- Renaming and creating refuse names that would leave the current directory;
+  download names taken from a server header are sanitized.
+- Deleting a directory no longer follows symlinks into another tree.
+- Permission, ownership and mount commands run as an argument vector, without
+  a shell and without exposing a password on the command line.
+- Decompressing always reports a result, so the window cannot wait forever.
+- The configuration file is written atomically.
+- Log entries carry the time they were written.
+
 #### V1.04
 
 - Pressing + on the numeric keypad, you can select all the extensions of the same extension, if you press ++, all are selected.

@@ -41,14 +41,31 @@ S9. Every fix ships with at least one runnable check that fails before it and pa
 
 | ID | Task | Specs | Route | Commit |
 |----|------|-------|-------|--------|
-| T1 | Repair cancel semantics for delete and transfer | S4, S5 | inline | `fix(transfer): repair cancel semantics` |
-| T2 | Repair drag-and-drop copy and download filename validation | S3, S7 | inline | `fix(explorer): copy on drop and validate download name` |
-| T3 | Symlink-safe recursive deletion and traversal-safe rename | S7 | inline | `fix(fs): stop following symlinks on delete` |
-| T4 | Argument-vector command execution for chmod/chown/mount/umount | S6 | inline | `fix(fs): run privileged commands without a shell` |
-| T5 | Compression: always answer the queue, validate 7z, consistent binary | S8 | inline | `fix(compression): always answer and validate 7z` |
-| T6 | Reliability truths: atomic config, honest return values, log timestamps | S9 | inline | `fix(core): make state reflect reality` |
+| T1 | Repair cancel semantics for delete and transfer | S4, S5 | inline | `a98c2af` |
+| T2 | Repair drag-and-drop copy and download filename validation | S3, S7 | inline | `a98c2af` |
+| T3 | Symlink-safe recursive deletion and traversal-safe rename | S7 | inline | `a98c2af` |
+| T4 | Argument-vector command execution for chmod/chown/mount/umount | S6 | inline | `b763b7f` |
+| T5 | Compression: always answer the queue, validate 7z, consistent binary | S8 | inline | `b763b7f` |
+| T6 | Reliability truths: atomic config, honest return values, log timestamps | S9 | inline | `b763b7f` |
 | T7 | Test suite: pure helpers plus regression tests | S9 | inline | `test: add regression suite` |
 | T8 | Project hygiene: tracked pyproject, pinned deps, dev requirements | S9 | inline | `chore: repair project hygiene` |
+
+### Delivery shape
+
+Slice boundary: T1-T3 in `a98c2af`, T4-T6 in `b763b7f`, T7-T8 in the final commit.
+The first two units exceed the ~400 authored line preference (1203 lines total) because
+one hardening pass touches every entry point of the same concern; if this is published
+as a PR it should be chained, one commit per PR slice, in commit order.
+
+### Verification evidence
+
+- `venv/bin/python -m compileall App.py controls entity utilities views icons` → OK.
+- `venv/bin/python -m pytest -q` → 23 passed.
+- Differential run: the new behaviour tests copied into a tree of base commit `b3534e6`
+  produce 3 failures and 5 errors (rename escapes the parent directory, `execute_cmd`
+  accepts a shell string and a list as `argv`, `Thread.exitcode`, missing
+  `wait_copy_result`), and `test_safe_path.py` errors on the missing module.
+  The same tests pass on the fixed tree.
 
 ## Out of scope (reported, not silently dropped)
 
@@ -63,3 +80,14 @@ L2. Prior turn: "revisa el proyecto y hazme una tabla numerada y por preferencia
 L3. Audit produced 53 numbered improvements; user authorized applying all that the
     orchestrator considers appropriate. Orchestrator decision: apply every item that can
     be verified without a display, keep the rest as reported remaining work.
+L4. Not applied, with reasons (all need a running GTK window to verify):
+    - Explorer split into listing/watchdog/search/preview services (#28).
+    - Single dialog base class replacing hand-rolled chrome and futures (#53).
+    - `Gtk.MessageDialog` → `Gtk.AlertDialog` migration (#52).
+    - Properties polling thread that builds widgets off the main thread (#50).
+    - `time.sleep(0.1)` before the context-menu popup (#45): it may be a workaround
+      for a GTK race, so removing it blind is not safe.
+    - Accessibility pass on the path bar (#52/a11y), live language switching (#40).
+    - Copy/move transaction journal with rollback (#12).
+    - CI workflow and the full utility suite (#35, #36).
+    - `action_keys` module-level double-press state (#32): it needs a class to move to.
