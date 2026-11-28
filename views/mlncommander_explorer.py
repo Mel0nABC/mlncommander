@@ -754,14 +754,43 @@ class Explorer(Gtk.ColumnView):
     ) -> None:
         """
         Download `url` into `dst_file` off the main loop
+
+        The main loop checks whether the destination exists before the
+        worker starts, so two drops of the same name can both pass that
+        check. The worker therefore claims the destination itself with
+        O_EXCL: only the worker that created the file may write it, and
+        only that worker may remove it when the transfer fails.
         """
         import urllib.request
 
         try:
+            # 0o666 is what urlretrieve would create the file with
+            fd = os.open(
+                dst_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666
+            )
+        except FileExistsError:
+            # Another drop already owns this name; leave its file alone
+            GLib.idle_add(
+                self.action.show_msg_alert,
+                self.win,
+                _("El fichero que intenta descarga ya existe"),
+            )
+            return
+        except OSError as e:
+            GLib.idle_add(
+                self.action.show_msg_alert,
+                self.win,
+                f"{_('No se pudo descargar el archivo')}\n{e}",
+            )
+            return
+
+        os.close(fd)
+
+        try:
             urllib.request.urlretrieve(url, dst_file)
         except Exception as e:
-            if dst_file.exists():
-                dst_file.unlink()
+            # Only the destination this worker claimed is removed
+            dst_file.unlink(missing_ok=True)
             GLib.idle_add(
                 self.action.show_msg_alert,
                 self.win,
