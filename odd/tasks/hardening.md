@@ -96,9 +96,9 @@ S18. Attribution of escalated R3-001: `utilities/file_manager.py` writes the sud
 | T9 | Move properties scans off GTK main thread without worker GTK access | S9, S10 | scoped worker | `32be48a` |
 | T10 | Stop the permissions poller on early close without stranding a non-daemon thread | S9, S11, S12 | scoped worker | `c28d658`, `9065656` |
 | T11 | Close the actionable review findings without touching delivery | S9, S13-S15 | scoped worker | `bb72412` |
-| T12 | Per-deletion cancel token instead of a shared reset flag | S9, S16 | scoped worker | pending |
-| T13 | Download to an exclusive destination without deleting another worker's file | S9, S17 | scoped worker | pending |
-| T14 | Bounded sudo password read with a real wrong-password outcome | S9, S18 | scoped worker | pending |
+| T12 | Per-deletion cancel token instead of a shared reset flag | S9, S16 | scoped worker | `faa196e` |
+| T13 | Download to an exclusive destination without deleting another worker's file | S9, S17 | scoped worker | `3ad1ab5` |
+| T14 | Bounded sudo password read with a real wrong-password outcome | S9, S18 | scoped worker | `3611d1e` |
 
 ### Delivery shape
 
@@ -327,3 +327,21 @@ Read-only attribution against base b3534e6. All three are candidate-caused:
   fast; the pty rewrite keeps the pty open, so a re-prompt blocks forever.
 - The stale location the review reported for R4-DOWNLOAD-RACE is
   `views/mlncommander_explorer.py:719,745-750,761,763-764`.
+
+### T12-T14 evidence (2026-11-28)
+
+- T12: RED `0 != 5` ("the cancelled deletion kept unlinking its tree") plus the
+  cancelled worker finishing the next deletion's dialog. GREEN with a per-deletion
+  event; the second deletion completes normally.
+- T13: RED 3 failures (two drops both claimed one name; a failed download deleted
+  another worker's file; the refused drop still reached the network). GREEN with an
+  O_EXCL claim; success path, name and messages unchanged.
+- T14: RED 6 failures (no bounded read existed). GREEN after bounding every wait,
+  detecting a re-prompt by its markers, and reaping and closing on every path.
+  Echo is off, so the password no longer appears in failure output.
+- Parent correction to T14: the first version used a 10 s inactivity deadline, which
+  would stop a legitimate silent recursive chown/chmod halfway and leave the tree
+  half-changed. The deadline is now 300 s and exists only as a stuck guard; the
+  wrong-password path is still detected by its markers in milliseconds.
+- Evidence: `pytest -o addopts="" -q` -> 61 passed, 12 subtests; headless
+  `unittest discover -s test` -> Ran 60, OK (skipped=6).
