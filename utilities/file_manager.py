@@ -22,6 +22,22 @@ gi.require_version("Gtk", "4.0")
 
 class File_manager:
 
+    # A sudo that keeps re-prompting never closes the pty, so the read needs
+    # a deadline: `SUDO_TIMEOUT` bounds every wait for output, and a child
+    # that exceeds it is terminated instead of hanging the caller thread.
+    # A wrong password is caught by its markers within milliseconds, so this
+    # deadline is only the last-resort guard against a stuck sudo. It must stay
+    # generous: killing a legitimate silent `chown -R` halfway leaves the tree
+    # half-changed, which is worse than waiting for a real command to finish.
+    SUDO_TIMEOUT = 300.0
+    SUDO_KILL_GRACE = 5.0
+    SUDO_READ_CHUNK = 1024
+    WRONG_PASSWORD_MARKERS = (
+        "incorrect password",
+        "no password was provided",
+        "try again",
+    )
+
     def __init__(self):
         self.STOP_PROCESS = False
 
@@ -438,60 +454,150 @@ class File_manager:
 
         return {"status": True, "msg": True}
 
-    def run_with_sudo(self, argv: list[str], passwd: str) -> dict:
+    def run_with_sudo(
+        self, argv: list[str], passwd: str, spawn=None
+    ) -> dict:
         """
         Run `argv` under sudo, writing the password to a pty.
 
         The password is never part of the command line nor of a shell
-        string, so it cannot be exposed in the process list.
+        string, so it cannot be exposed in the process list. A wrong
+        password makes sudo print "Sorry, try again" and re-prompt instead
+        of closing the pty, so the output is read with a deadline: the child
+        is terminated when it expires and the pty is always closed and the
+        child reaped.
         """
         import pty
 
+        spawn = spawn or subprocess.Popen
         master_fd, slave_fd = pty.openpty()
+        self.disable_password_echo(slave_fd)
 
         try:
-            process = subprocess.Popen(
-                ["sudo", "-S", "-k", "--"] + argv,
+            process = spawn(
+                ["sudo", "-S", "-k", "--"] + [str(part) for part in argv],
                 stdin=slave_fd,
                 stdout=slave_fd,
                 stderr=slave_fd,
                 text=True,
             )
+        except OSError as error:
+            os.close(master_fd)
+            return {"status": False, "msg": str(error)}
         finally:
             os.close(slave_fd)
 
-        os.write(master_fd, (passwd + "\n").encode())
-
         output = ""
-        while process.poll() is None:
+
+        try:
             try:
-                chunk = os.read(master_fd, 1024)
+                os.write(master_fd, (passwd + "\n").encode())
+            except OSError:
+                pass
+
+            output = self.read_sudo_output(master_fd, process)
+        finally:
+            self.reap_process(process)
+            os.close(master_fd)
+
+        return self.sudo_result(process.returncode, output)
+
+    def disable_password_echo(self, slave_fd: int) -> None:
+        """
+        Stop the pty line discipline from echoing the password back.
+
+        Without this the password written to the master would be echoed by
+        the terminal and end up in the failure message shown to the user.
+        """
+        import termios
+
+        try:
+            attributes = termios.tcgetattr(slave_fd)
+            attributes[3] &= ~(termios.ECHO | termios.ECHOE | termios.ECHOK)
+            termios.tcsetattr(slave_fd, termios.TCSANOW, attributes)
+        except termios.error:
+            # Without a termios layer the read is still bounded below.
+            pass
+
+    def read_sudo_output(self, master_fd: int, process) -> str:
+        """
+        Read the child output until it ends, it stalls or it re-prompts.
+
+        Every wait for output is bounded by `SUDO_TIMEOUT`, and a password
+        re-prompt stops the read at once instead of waiting for input that
+        will never be written.
+        """
+        import select
+
+        collected = b""
+
+        while True:
+            try:
+                ready, _, _ = select.select(
+                    [master_fd], [], [], self.SUDO_TIMEOUT
+                )
+            except OSError:
+                break
+
+            if not ready:
+                # No output within the deadline: the child is waiting for
+                # something that will never arrive, such as a second
+                # password. The caller terminates it.
+                break
+
+            try:
+                chunk = os.read(master_fd, self.SUDO_READ_CHUNK)
             except OSError:
                 break
 
             if not chunk:
                 break
 
-            output += chunk.decode("utf-8", errors="replace")
+            collected += chunk
 
-        os.close(master_fd)
-        process.wait()
-
-        if process.returncode != 0:
-            lowered = output.lower()
-
-            if (
-                "incorrect password" in lowered
-                or "no password was provided" in lowered
+            if self.answered_wrong_password(
+                collected.decode("utf-8", errors="replace")
             ):
-                return {"status": False, "msg": _("Password incorrecto")}
+                break
 
-            return {
-                "status": False,
-                "msg": output.strip() or _("La operación falló"),
-            }
+        return collected.decode("utf-8", errors="replace")
 
-        return {"status": True, "msg": True}
+    def answered_wrong_password(self, output: str) -> bool:
+        """True when sudo already said the password was rejected."""
+        lowered = output.lower()
+
+        return any(marker in lowered for marker in self.WRONG_PASSWORD_MARKERS)
+
+    def reap_process(self, process) -> None:
+        """
+        Terminate the child when it is still alive and always reap it.
+
+        A killed but never waited child stays a zombie and keeps the pty
+        open, so both the termination and the wait happen here.
+        """
+        if process.poll() is None:
+            process.terminate()
+
+            try:
+                process.wait(timeout=self.SUDO_KILL_GRACE)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+        else:
+            process.wait()
+
+    def sudo_result(self, returncode: int | None, output: str) -> dict:
+        """Map the child result to the outcome the caller already shows."""
+        if returncode == 0:
+            return {"status": True, "msg": True}
+
+        if self.answered_wrong_password(output):
+            return {"status": False, "msg": _("Password incorrecto")}
+
+        return {
+            "status": False,
+            "msg": output.strip() or _("La operación falló"),
+        }
 
     def properties_path_list(
         self, path_list: list[Path], progress_callback=None
