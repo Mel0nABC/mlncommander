@@ -126,6 +126,14 @@ S28. User report after T18: "para que aparezcan los metadatos, tienes que bajar 
      como para que redibuje". An enriched value must appear in its cell without the user
      scrolling, as soon as its batch is applied.
 
+S29. User request: "haz lo que toque para poder generar un appimage". The repository must
+     carry a reproducible build script that turns the current commit into a runnable
+     AppImage without manual steps, without root, and cleaning its own work directory.
+
+S30. The AppImage must run the application from the bundled copy of the code and the
+     virtualenv, must not depend on the virtualenv path of this machine, and must state
+     plainly what it still requires from the host system.
+
 ## Tasks
 
 | ID | Task | Specs | Route | Commit |
@@ -149,6 +157,7 @@ S28. User report after T18: "para que aparezcan los metadatos, tienes que bajar 
 | T17 | Make network copies fast: large buffer, throttled progress, one refresh | S9, S21-S23 | scoped worker | `36c0d25` |
 | T18 | Progressive listing: names first, metadata enriched in the background | S9, S24-S26 | scoped worker | `82c1173` |
 | T19 | Fix the T18 regressions: name order and metadata that only appears on scroll | S9, S27-S28 | scoped worker | `03def91` |
+| T20 | Reproducible AppImage build script | S29-S30 | scoped worker | pending |
 
 ### Delivery shape
 
