@@ -78,7 +78,7 @@ S15. From non-blocking finding R2-001: the compression password read must not bl
 | T8 | Project hygiene: tracked pyproject, pinned deps, dev requirements | S9 | inline | `f81cb2a` |
 | T9 | Move properties scans off GTK main thread without worker GTK access | S9, S10 | scoped worker | `32be48a` |
 | T10 | Stop the permissions poller on early close without stranding a non-daemon thread | S9, S11, S12 | scoped worker | `c28d658`, `9065656` |
-| T11 | Close the actionable review findings without touching delivery | S9, S13-S15 | scoped worker | pending |
+| T11 | Close the actionable review findings without touching delivery | S9, S13-S15 | scoped worker | `bb72412` |
 
 ### Delivery shape
 
@@ -269,3 +269,26 @@ actionable findings are fixed. `R3-003` is excluded as a false positive
 (`utilities/remove.py:237` awaits `wait_response_dialog`, which destroys the
 dialog after the future resolves); the escalated `R3-001` and
 `R4-DOWNLOAD-RACE` were never surfaced and stay open for inspection.
+
+### T11 evidence (2026-11-28)
+
+- S13: `result_total_files` now has one writer, in the main context; the
+  permissions poller no longer assigns it either. RED: the scan worker stored the
+  summary off the main thread.
+- S15: the password read is bounded by `PASSWORD_TIMEOUT` and returns the same
+  cancellation result the dialog produces, so `uncompress` posts exactly one
+  result on every exit path. RED: the extraction blocked forever on the read.
+- S14: `wait_copy_result` ends with a visible outcome instead of looping while its
+  worker stays alive. RED: the wait never returned and `copy_file` hung.
+
+Parent correction on top of the worker's S14 fix: the first version reused the
+failure branch, which unlinks the destination. A stalled-not-failed copy may
+still be writing that file, so a timeout would have deleted a destination the
+user was copying over. Now only a destination that stops growing for
+`RESULT_TIMEOUT` counts as stalled, the wait sets `copy_wait_timed_out`, and that
+path reports the stall without touching the file. RED for this rule: with the
+progress signal patched away, the slow-but-progressing copy is reported stalled
+(`None != {'ok': True, 'error': None}`); GREEN with it.
+
+Evidence: `pytest -o addopts="" -q` -> 48 passed, 12 subtests; headless
+`unittest discover -s test` -> Ran 47, OK (skipped=6).
