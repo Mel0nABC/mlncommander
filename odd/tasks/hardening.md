@@ -157,7 +157,7 @@ S30. The AppImage must run the application from the bundled copy of the code and
 | T17 | Make network copies fast: large buffer, throttled progress, one refresh | S9, S21-S23 | scoped worker | `36c0d25` |
 | T18 | Progressive listing: names first, metadata enriched in the background | S9, S24-S26 | scoped worker | `82c1173` |
 | T19 | Fix the T18 regressions: name order and metadata that only appears on scroll | S9, S27-S28 | scoped worker | `03def91` |
-| T20 | Reproducible AppImage build script | S29-S30 | scoped worker | pending |
+| T20 | Reproducible AppImage build script | S29-S30 | scoped worker | `523fded` |
 
 ### Delivery shape
 
@@ -570,3 +570,24 @@ The user ran the published build (`main` at 4c1847d) and confirmed the result: e
 /bin shows the names instantly and the metadata fills in about a second later. That
 closes S27/S28 in real use, beyond the probes: the listing paints from the names-only
 pass and the enriched values reach already bound cells without scrolling.
+
+### T20 evidence (2026-11-28)
+
+- `packaging/build_appimage.sh`: no root, no network, temporary work directory it
+  removes. Builds the AppDir from the current commit, ships the payload with a
+  relocated Python 3.14 and the virtualenv site-packages, installs the desktop file
+  and icon, names the artifact from `git describe --tags`, runs appimagetool, then
+  smoke tests: extracts to a random path, proves the third-party imports resolve from
+  the bundled tree and not from this machine, and starts the app under a timeout
+  (verified it acquires `com.mel0n.mlncommander` on the session bus).
+- Parent re-ran it on this machine: exit 0 in 26 s, artifact 18 MB
+  (`mlnCommander_v1.05-1-g6eaddc0.AppImage`), smoke passed, no build path such as
+  `/opt/mlncommander` embedded.
+- `--bundle-gtk` variant: 25 MB, libgtk-4 and libpython loaded from the mount; its
+  GTK is the build machine's, so it is not portable and the script says so.
+- Host requirements documented in README and in the script header: GTK 4 with matching
+  typelibs, libtk8.6 and libtcl8.6 (the window queries the screen size through Tk),
+  an X11 display, and glibc at least as new as the build machine's.
+- Verified tag naming in a throw-away clone: `v9.99.0` produced
+  `mlnCommander_v9.99.0.AppImage`, matching the naming used by earlier releases.
+- Not run: the test suite (application source untouched).

@@ -19,6 +19,10 @@ from gi.repository import Gtk  # noqa: E402
 
 # Configure gettext
 APP_NAME = "mlncommander"
+# Single source of truth for the version the application reports. The AppImage
+# build names its artifact from `git describe`, but what the About window shows
+# is this value, so a release only has to change it here.
+APP_VERSION = "1.05"
 APP_HOME = os.path.dirname(__file__)
 LOCALE_DIR = os.path.join(APP_HOME, "locales")
 

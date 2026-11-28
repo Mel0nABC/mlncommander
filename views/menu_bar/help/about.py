@@ -42,7 +42,7 @@ class About(Gtk.Window):
 
         text_about = _(
             "MlnCommander\n\n"
-            "Versión: 1.04.1\n\n"
+            "Versión: {}\n\n"
             "Descripción:\n\n"
             "MlnCommander es un explorador de archivos de doble explorador\n"
             "que permite gestionar tus carpetas y archivos de manera rápida\n"
@@ -52,7 +52,7 @@ class About(Gtk.Window):
             "Autor: MeL0nABC\n\n"
             "Licencia: MIT\n\n"
             "Sitio web del Proyecto: https://github.com/MeL0nABC/mlncommander\n\n"  # noqa :E501
-        )
+        ).format(App.APP_VERSION)
 
         lbl_text = Gtk.Label.new(_(text_about))
 
