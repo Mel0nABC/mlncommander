@@ -4,12 +4,16 @@
 from utilities.i18n import _
 from utilities.safe_path import safe_child, sanitize_download_name
 from views.pop_up_windows.contextual_menu import ContextBox
-from utilities.file_manager import File_manager
+from utilities.file_manager import File_manager, Progressive_listing
+from entity.file_or_directory_info import compare_rows
 from utilities.log_manager import LogManager
 from icons.icon_manager import IconManager
 from utilities.access_control import AccessControl
 from controls.actions import Actions
 from utilities.my_watchdog import My_watchdog
+from views.properties.mlncommander_information import (
+    Main_thread_dispatcher,
+)
 from pathlib import Path
 import shutil
 import threading
@@ -51,6 +55,12 @@ class Explorer(Gtk.ColumnView):
         self.COUNT_RST_TIME = 5000
         self.search_str_entry = None
         self.store = None
+        self.sorter = None
+        self.sort_model = None
+        self.name_column = None
+        self.sort_columns = []
+        self.progressive_listing = None
+        self.listing_dispatcher = None
         self.img_box = None
         self.click_handler = 0
         self.background_list = self.get_last_child()
@@ -83,26 +93,7 @@ class Explorer(Gtk.ColumnView):
             factory = Gtk.SignalListItemFactory()
             factory.connect("setup", self.setup, property_name)
             factory.connect("bind", self.bind, property_name)
-
-            def customSort(a, b, *user_data):
-
-                attr = user_data[0]
-
-                val_a = getattr(a, attr)
-                val_b = getattr(b, attr)
-
-                if a.name == "..":
-                    return -1
-
-                if b.name == "..":
-                    return 0
-
-                if a.type == "DIR" and b.type != "DIR":
-                    return -1
-                if a.type != "DIR" and b.type == "DIR":
-                    return 0
-
-                return (val_a > val_b) - (val_a < val_b)
+            factory.connect("unbind", self.unbind, property_name)
 
             column_header_title = ""
             customSortType = ""
@@ -123,11 +114,19 @@ class Explorer(Gtk.ColumnView):
                 customSortType = "permissions"
             sorter = None
             if customSortType:
-                sorter = Gtk.CustomSorter.new(customSort, customSortType)
+                # One comparator, shared with the phase-one order: directories
+                # first, then by the column value, ties by name (S27).
+                sorter = Gtk.CustomSorter.new(compare_rows, customSortType)
 
             column = Gtk.ColumnViewColumn.new(column_header_title, factory)
 
             column.set_sorter(sorter)
+
+            if customSortType:
+                self.sort_columns.append((column, customSortType))
+
+            if property_name == "name":
+                self.name_column = column
 
             # Column visual configuration
 
@@ -197,6 +196,16 @@ class Explorer(Gtk.ColumnView):
 
         self.activate_gesture_click_label_right_click(None, self)
 
+        # A column view that is going away must stop its enrichment at once,
+        # so no queued batch can outlive the widgets it binds to.
+        self.connect("destroy", self.on_destroy)
+
+    def on_destroy(self, widget: Gtk.Widget) -> None:
+        """
+        Stop the background listing of a view that is being destroyed.
+        """
+        self.stop_progressive_listing()
+
     def setup(
         self,
         signal: Gtk.SignalListItemFactory,
@@ -206,34 +215,32 @@ class Explorer(Gtk.ColumnView):
         """
         Configure type columnview Cell
         """
+        main_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
 
-        def setup_when_idle():
-            """
-            Depent of type, set Gtk.Image for icons or Gtk.Label for text
-            """
-            main_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        if property_name == "type_str":
+            img = Gtk.Image()
+            img.set_hexpand(True)
+            main_box.append(img)
+        else:
 
-            if property_name == "type_str":
-                img = Gtk.Image()
-                main_box.append(img)
-            else:
+            label = Gtk.Label(xalign=0)
+            label.set_margin_top(0)
+            # These two do not depend on the row, so they are set once per
+            # cell here instead of on every bind of it.
+            label.set_hexpand(True)
+            label.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
+            main_box.append(label)
 
-                label = Gtk.Label(xalign=0)
-                label.set_margin_top(0)
-                main_box.append(label)
+        cell.set_child(main_box)
+        gesture_int, gesture = self.activate_gesture_click_label(
+            cell, main_box
+        )
+        self.label_gesture_list[gesture_int] = gesture
 
-            cell.set_child(main_box)
-            gesture_int, gesture = self.activate_gesture_click_label(
-                cell, main_box
-            )
-            self.label_gesture_list[gesture_int] = gesture
-
-            gesture_int_right, gesture_right = (
-                self.activate_gesture_click_label_right_click(cell, main_box)
-            )
-            self.row_gesture_right_list[gesture_int_right] = gesture_right
-
-        setup_when_idle()
+        gesture_int_right, gesture_right = (
+            self.activate_gesture_click_label_right_click(cell, main_box)
+        )
+        self.row_gesture_right_list[gesture_int_right] = gesture_right
 
     def activate_gesture_click_label(
         self, cell: Gtk.ColumnViewCell, widget: Gtk.Widget
@@ -295,35 +302,92 @@ class Explorer(Gtk.ColumnView):
         cell: Gtk.ColumnViewCell,
         property_name: str,
     ) -> None:
-        def bind_when_idle():
-            """
-            Set value for columnview cells
-            """
-            item = cell.get_item()
-            if item:
-                main_box = cell.get_child()
-                value = item.get_property(property_name)
-                if property_name == "type_str":
-                    if item.type == "DIR":
-                        pintable = self.icon_manager.get_folder_icon(
-                            item.path_file
-                        )
-                    elif item.type == "FILE":
-                        path = item.path_file
-                        pintable = self.icon_manager.get_icon_for_file(path)
-                    else:
-                        pintable = self.icon_manager.get_back_icon()
+        """
+        Set the value a cell shows, and keep following it (S28).
 
-                    image = main_box.get_first_child()
-                    image.set_hexpand(True)
-                    image.set_from_paintable(pintable)
-                else:
-                    label = main_box.get_first_child()
-                    label.set_text(str(value))
-                    label.set_hexpand(True)
-                    label.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
+        The text columns bind the row property they display, so a value the
+        background enrichment writes reaches a cell that is already on
+        screen instead of waiting for the user to scroll; the icon column
+        follows the row type, which turns a symlink from FILE into DIR. A
+        recycled cell drops the binding of its previous row first, in
+        `unbind` and again here, so it can never show two rows at once.
+        """
+        item = cell.get_item()
+        if item is None:
+            return
 
-        GLib.idle_add(bind_when_idle)
+        main_box = cell.get_child()
+
+        if property_name == "type_str":
+            image = main_box.get_first_child()
+            self.release_cell(cell)
+            self.set_type_icon(image, item)
+            cell.type_handler = (
+                item,
+                item.connect("type-changed", self.on_row_type_changed, image),
+            )
+            return
+
+        label = main_box.get_first_child()
+        self.release_cell(cell)
+
+        if property_name == "name":
+            # A row never changes its name after phase one, so its cell is
+            # filled once instead of binding a property nobody updates.
+            label.set_text(item.name)
+            return
+
+        cell.value_binding = item.bind_property(
+            property_name,
+            label,
+            "label",
+            GObject.BindingFlags.SYNC_CREATE,
+        )
+
+    def unbind(
+        self,
+        signal: Gtk.SignalListItemFactory,
+        cell: Gtk.ColumnViewCell,
+        property_name: str,
+    ) -> None:
+        """
+        Stop a recycled cell from following the row it showed before.
+        """
+        self.release_cell(cell)
+
+    def release_cell(self, cell: Gtk.ColumnViewCell) -> None:
+        """
+        Drop the binding and the type handler this cell carries, if any.
+        """
+        binding = getattr(cell, "value_binding", None)
+        if binding is not None:
+            binding.unbind()
+            cell.value_binding = None
+
+        handler = getattr(cell, "type_handler", None)
+        if handler is not None:
+            item, handler_id = handler
+            item.disconnect(handler_id)
+            cell.type_handler = None
+
+    def set_type_icon(self, image: Gtk.Image, item) -> None:
+        """
+        Show the icon of the type the row has now.
+        """
+        if item.type == "DIR":
+            pintable = self.icon_manager.get_folder_icon(item.path_file)
+        elif item.type == "FILE":
+            pintable = self.icon_manager.get_icon_for_file(item.path_file)
+        else:
+            pintable = self.icon_manager.get_back_icon()
+
+        image.set_from_paintable(pintable)
+
+    def on_row_type_changed(self, item, image: Gtk.Image) -> None:
+        """
+        Redraw the icon of a row whose type the enrichment changed.
+        """
+        self.set_type_icon(image, item)
 
     def set_explorer_focus(
         self,
@@ -355,10 +419,14 @@ class Explorer(Gtk.ColumnView):
         if self.selection:
             self.selection.unselect_all()
 
+        # Leaving this directory stops its enrichment before any of its rows
+        # can reach the model that replaces them.
+        self.stop_progressive_listing()
+
         if store:
             self.store = store
         else:
-            self.store = File_manager().get_path_list(path)
+            self.store = self.start_progressive_listing(path)
             if self.actual_path != path:
                 self.start_watchdog(path, self)
 
@@ -375,6 +443,110 @@ class Explorer(Gtk.ColumnView):
         self.sort_model = Gtk.SortListModel.new(self.store, self.sorter)
         self.selection = Gtk.MultiSelection.new(self.sort_model)
         self.set_model(self.selection)
+
+        # The names of phase one are on screen from here on: the metadata of
+        # the rest of the directory arrives in batches from a worker thread.
+        if self.progressive_listing is not None:
+            self.progressive_listing.start()
+
+    def start_progressive_listing(self, path: Path) -> Gio.ListStore:
+        """
+        Build the names-only view of `path` and queue its enrichment
+        (S25). Must run on the main thread: it creates the rows.
+        """
+        dispatcher = Main_thread_dispatcher()
+        apply_batch = self.apply_metadata_batch
+        finish = self.on_enrichment_finished
+        listing = Progressive_listing(
+            path,
+            lambda batch: dispatcher.post(apply_batch, batch),
+            lambda: dispatcher.post(finish),
+        )
+        store = listing.build()
+
+        if not store:
+            dispatcher.invalidate()
+            return Gio.ListStore.new(File_or_directory_info)
+
+        self.listing_dispatcher = dispatcher
+        self.progressive_listing = listing
+
+        return store
+
+    def stop_progressive_listing(self) -> None:
+        """
+        Stop the enrichment of the previous directory, and drop anything it
+        has already queued for the main context.
+        """
+        if self.progressive_listing is not None:
+            self.progressive_listing.cancel()
+            self.progressive_listing = None
+
+        if self.listing_dispatcher is not None:
+            self.listing_dispatcher.invalidate()
+            self.listing_dispatcher = None
+
+    def apply_metadata_batch(self, batch: list) -> None:
+        """
+        Apply one enriched batch. Main thread only: the worker hands over
+        plain metadata, never a Gtk object nor a row it has touched.
+
+        Nothing is re-spliced: each row notifies the cells that display it,
+        so a value that arrives while the row is on screen is shown without
+        the user scrolling and without handing the whole store back to the
+        view (S28).
+        """
+        for row, metadata in batch:
+            row.apply_metadata(metadata)
+
+    def on_enrichment_finished(self) -> None:
+        """
+        The whole directory has been enriched: settle the order.
+        """
+        self.resort_after_enrichment()
+
+    def resort_after_enrichment(self) -> None:
+        """
+        Give an active sort the order its enriched values call for (S28).
+
+        A name never changes, so a name sort is already right. Every other
+        sortable column reads a field the enrichment wrote, and this GTK
+        caches the sort keys of a `Gtk.ColumnViewSorter` for as long as the
+        view lives: writing a value, emitting `changed` on the sorter or
+        re-applying the same sort all keep the cached keys, so nothing
+        re-sorts on its own. Replacing the sorted column's sorter and
+        re-applying that sort is the deterministic trigger, and it runs once
+        per directory instead of once per batch, so the main loop never pays
+        for a re-sort 50 times while the metadata is arriving.
+        """
+        model = self.sort_model
+        if model is None:
+            return
+
+        sorter = model.get_sorter()
+        if sorter.get_n_sort_columns() == 0:
+            return
+
+        primary = sorter.get_primary_sort_column()
+        if primary is None:
+            return
+
+        attribute = self.sort_attribute(primary)
+        if attribute in (None, "name"):
+            return
+
+        order = sorter.get_primary_sort_order()
+        primary.set_sorter(Gtk.CustomSorter.new(compare_rows, attribute))
+        self.sort_by_column(primary, order)
+
+    def sort_attribute(self, column: Gtk.ColumnViewColumn) -> str:
+        """
+        The row field one sortable column sorts by, or None.
+        """
+        for known_column, attribute in self.sort_columns:
+            if known_column is column:
+                return attribute
+        return None
 
     def start_watchdog(self, path: Path, explorer: "Explorer") -> None:
         """

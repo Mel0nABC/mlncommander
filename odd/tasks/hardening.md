@@ -118,6 +118,14 @@ S25. The first paint must show the rows that fit on screen from a names-only pas
 S26. Sorting and the search mode must keep working while the metadata arrives, and no
      GTK call may happen off the main thread.
 
+S27. User report after T18: "no aparecen los directorios y archivos ordenados por
+     nombre". Entering /bin or /usr/bin must show directories first and then files by
+     name, exactly as the blocking listing did, before any metadata has arrived.
+
+S28. User report after T18: "para que aparezcan los metadatos, tienes que bajar filas
+     como para que redibuje". An enriched value must appear in its cell without the user
+     scrolling, as soon as its batch is applied.
+
 ## Tasks
 
 | ID | Task | Specs | Route | Commit |
@@ -139,7 +147,8 @@ S26. Sorting and the search mode must keep working while the metadata arrives, a
 | T15 | Catch a re-prompt in any locale without killing a running command | S9, S19 | scoped worker | `7a00656` |
 | T16 | Keep the user locale for privileged command output while sudo stays untranslated | S9, S20 | scoped worker | `7cde1b5` |
 | T17 | Make network copies fast: large buffer, throttled progress, one refresh | S9, S21-S23 | scoped worker | `36c0d25` |
-| T18 | Progressive listing: names first, metadata enriched in the background | S9, S24-S26 | scoped worker | pending |
+| T18 | Progressive listing: names first, metadata enriched in the background | S9, S24-S26 | scoped worker | `82c1173` |
+| T19 | Fix the T18 regressions: name order and metadata that only appears on scroll | S9, S27-S28 | scoped worker | `03def91` |
 
 ### Delivery shape
 
@@ -495,3 +504,53 @@ is a mount change the user applies with root: `cache=strict,actimeo=30`.
 - `File_or_directory_info` per entry: about 0.9 ms, ~550 ms for the directory.
 - Conclusion: the lag is model construction on the main thread, not GTK drawing;
   `Gtk.ColumnView` already virtualises rows.
+
+### T18 evidence (2026-11-28)
+
+- /usr/bin with 5159 entries, three runs each, same probe against the base commit:
+  `Explorer.load_data` 673-709 ms -> 122-125 ms; entry to first paint 724-754 ms ->
+  143-145 ms. Phase one alone (scandir, name sort, 5160 rows) is 62 ms. Metadata
+  arrives in 52 batches with a worst main-loop block of 5.6-7.2 ms instead of one
+  690 ms block.
+- Phase one uses `DirEntry.is_dir(follow_symlinks=False)` with no stat, no compressed
+  probe and no permission lookup; phase two enriches from a daemon worker that
+  publishes plain dicts through the main-context dispatcher and is cancelled on
+  directory change or destroy.
+- Rows keep one GObject property (`path`, the one the selected-items views read); the
+  other nine fields are plain attributes, because nine property writes per row were
+  most of the model cost.
+- S25 is only partly met end to end: model construction is 62 ms, but the first paint
+  is about 143 ms because roughly 60 ms is the pre-existing per-visible-cell
+  `set_model`/setup cost, identical with 300 rows and with 5160 rows. Reaching "low
+  tens of ms" needs that cell setup refactored, which is a separate item.
+- Pre-existing defect found and NOT caused by this change (reproduced on the base
+  commit): filtering a 5160-row store attached to a `Gtk.ColumnView` aborts GTK in
+  `controls/action_keys.py::find_name_path` (`gtklistitemmanager.c:1039`). So "type
+  in the search bar on a huge directory" could not be verified end to end; the model
+  rule is pinned by a test instead. Worth its own task.
+- Evidence: `pytest -o addopts="" -q` -> 107 passed, 23 subtests; headless
+  `unittest discover -s test` -> Ran 106, OK (skipped=6).
+
+### T19 evidence (2026-11-28)
+
+- S28 fixed: `size`, `date_created_str` and `permissions` are GObject properties again and the cell
+  binds them with SYNC_CREATE; the icon follows a `type-changed` signal; unbind releases every
+  binding of a recycled cell; the batch no longer re-splices. Real window: 204 stale labels out of
+  205 visible cells -> 0, with no scrolling. RED reproduced through the real bind: the label was
+  empty before and after enrichment while the row already had its size.
+- S27 partly: the store order was NOT reproducible as wrong in a fresh window. The reproducible
+  defect was that phase one and the column sorters used different comparators, one of them not
+  antisymmetric (file against directory returned 0), case-sensitive, with no tie-break. Both now
+  share one documented order: back row, directories, files, by lower-case name with a case tie-break.
+  GTK 4.24 caches ColumnView sorter keys, so enrichment never re-sorts on its own; the sorted
+  column's sorter is replaced once when enrichment finishes, and only for a non-name column
+  (~81 ms once on 5160 rows).
+- Measured on /usr/bin, real window, medians of 5 runs (82c1173 -> this change): phase one
+  53.8 -> 58.7 ms; `set_model` 94.9 -> 118.6 ms (bind work moved inline, 8.7 -> 46.3 ms, and labels
+  now actually update); folder-icon lookups 19.2 -> 1.2 ms; longest main-loop block 226.4 -> 124.2 ms.
+  `load_data` total 120.5 -> 142.4 ms: more honest work in the same place, with a shorter worst block.
+- Evidence: `DISPLAY=:0 pytest -o addopts="" -q` -> 125 passed, 23 subtests; headless
+  `unittest discover -s test` -> Ran 124, OK (skipped=10); display run -> 124 OK, 0 skipped.
+- Still open: a probe window stayed visible up to ~90 s before the close directive (now every probe
+  destroys its window in a finally under a timeout); the pre-existing search abort on a huge
+  directory; and the completion re-sort block of ~81 ms.
