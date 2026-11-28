@@ -105,7 +105,7 @@ S19. Found by independent verification of T14: the wrong-password markers are
 | T12 | Per-deletion cancel token instead of a shared reset flag | S9, S16 | scoped worker | `faa196e` |
 | T13 | Download to an exclusive destination without deleting another worker's file | S9, S17 | scoped worker | `3ad1ab5` |
 | T14 | Bounded sudo password read with a real wrong-password outcome | S9, S18 | scoped worker | `3611d1e` |
-| T15 | Catch a re-prompt in any locale without killing a running command | S9, S19 | scoped worker | pending |
+| T15 | Catch a re-prompt in any locale without killing a running command | S9, S19 | scoped worker | `7a00656` |
 
 ### Delivery shape
 
@@ -366,3 +366,26 @@ Read-only attribution against base b3534e6. All three are candidate-caused:
   command and reports a false wrong password; an injected `spawn` raising a
   non-OSError leaks `master_fd`.
 - Mutation checks confirmed the three new test modules are non-vacuous.
+
+### T15 evidence (2026-11-28)
+
+- Blocking finding closed: the privileged child runs with a fixed untranslated
+  locale, and a rejection is a second sudo prompt line ending the output, not a
+  phrase. RED before the fix: the Spanish re-prompt waited out the deadline and
+  returned raw sudo text.
+- Second clause: a command failure whose text contains a marker phrase is reported
+  as itself (`cannot access`) instead of `Password incorrecto`. RED before: it was
+  reported as a wrong password.
+- Descriptor leak from a non-OSError `spawn` closed: every path now closes once, and
+  a spawn exception becomes a failure result. RED before: the exception escaped.
+- Durable tests added from the verification set: locale re-prompt, marker and prompt
+  in output, a child ignoring the stop signal, both spawn failures, reverse
+  delete-cancel, recursive cancellation, symlink destination, and a claim that
+  fails while a second drop is refused. Mutation check: the end-anchor rule is
+  non-vacuous.
+- Deliberate behaviour change: privileged commands run through this sudo path now
+  inherit `LC_ALL=C`, so their own error text is English even for a Spanish user.
+  The pkexec path is unchanged. Reverting it would cost locale-independent
+  wrong-password detection.
+- Evidence: `pytest -o addopts="" -q` -> 71 passed, 12 subtests; headless
+  `unittest discover -s test` -> Ran 70, OK (skipped=6).
