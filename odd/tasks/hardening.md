@@ -42,6 +42,11 @@ S10. Follow-up from review table row #50: the properties view must not create or
      stop publishing UI updates after the properties window is closed. Preserve
      the visible summary and per-path details.
 
+S11. Found by independent verification of T9: closing the properties window before
+     the summary scan finishes must not leave a non-daemon poller thread alive, and
+     the application must still exit afterwards. The permissions page summary must
+     still appear when the scan does finish.
+
 ## Tasks
 
 | ID | Task | Specs | Route | Commit |
@@ -55,6 +60,7 @@ S10. Follow-up from review table row #50: the properties view must not create or
 | T7 | Test suite: pure helpers plus regression tests | S9 | inline | `test: add regression suite` |
 | T8 | Project hygiene: tracked pyproject, pinned deps, dev requirements | S9 | inline | `f81cb2a` |
 | T9 | Move properties scans off GTK main thread without worker GTK access | S9, S10 | scoped worker | `32be48a` |
+| T10 | Stop the permissions poller on early close without stranding a non-daemon thread | S9, S11 | scoped worker | `c28d658` |
 
 ### Delivery shape
 
@@ -160,7 +166,7 @@ L4. Not applied, with reasons (all need a running GTK window to verify):
       applied as T9 for `Information`; `views/properties/mlncommander_permissions.py`
       still spawns a sleeping thread that creates widgets and polls
       `information.result_total_files` off the main thread. Same defect class,
-      separate follow-up task.
+      separate follow-up task (T10: it strands a non-daemon thread on early close).
     - `time.sleep(0.1)` before the context-menu popup (#45): it may be a workaround
       for a GTK race, so removing it blind is not safe.
     - Accessibility pass on the path bar (#52/a11y), live language switching (#40).
@@ -196,3 +202,22 @@ Specs covered: S10; S9 through `test/test_properties_threads.py`.
 - Slice boundary: T9 is one commit (`32be48a`, 445 changed lines in the view);
   the whole branch is past the ~400-line guidance, so publishing should be
   chained per commit.
+
+### T10 evidence (2026-11-28)
+
+Found by independent verification of T9, not by the implementation report.
+
+- RED before the fix: the display-gated early-close test failed with
+  `Thread-1 (waiting_to_create) still polling after the window closed`, and the
+  run then hung until its 180 s timeout (exit 124) because the non-daemon poller
+  was joined at interpreter shutdown. The off-main-thread test failed with a
+  second thread in the GTK access set.
+- GREEN: `DISPLAY=:0 pytest test/test_properties_threads.py` -> 13 passed;
+  `pytest -o addopts="" -q` -> 36 passed, 12 subtests; `unittest discover -s test`
+  -> 35 tests OK.
+- Independent parent probe (25x300 files, close at 80 ms): dispatchers dead,
+  no `waiting_to_create` thread after 1 s, no non-daemon threads left, process
+  exit 0.
+- Change: the poller waits on a stop event set by `Information.stop()`, is a
+  daemon, is never joined, and builds its summary in the main context through
+  the dispatcher. `Properties.on_unrealize` stops both pages.
