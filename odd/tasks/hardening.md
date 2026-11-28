@@ -47,6 +47,11 @@ S11. Found by independent verification of T9: closing the properties window befo
      the application must still exit afterwards. The permissions page summary must
      still appear when the scan does finish.
 
+S12. Found by independent verification of T10: the test suite must stay importable
+     and green without a display, and the early-close guard must not be lost
+     headless. Display-dependent cases may skip, but the module must import and the
+     non-display tests must still run.
+
 ## Tasks
 
 | ID | Task | Specs | Route | Commit |
@@ -60,7 +65,7 @@ S11. Found by independent verification of T9: closing the properties window befo
 | T7 | Test suite: pure helpers plus regression tests | S9 | inline | `test: add regression suite` |
 | T8 | Project hygiene: tracked pyproject, pinned deps, dev requirements | S9 | inline | `f81cb2a` |
 | T9 | Move properties scans off GTK main thread without worker GTK access | S9, S10 | scoped worker | `32be48a` |
-| T10 | Stop the permissions poller on early close without stranding a non-daemon thread | S9, S11 | scoped worker | `c28d658` |
+| T10 | Stop the permissions poller on early close without stranding a non-daemon thread | S9, S11, S12 | scoped worker | `c28d658`, reopened |
 
 ### Delivery shape
 
@@ -221,3 +226,13 @@ Found by independent verification of T9, not by the implementation report.
 - Change: the poller waits on a stop event set by `Information.stop()`, is a
   daemon, is never joined, and builds its summary in the main context through
   the dispatcher. `Properties.on_unrealize` stops both pages.
+
+### T10 reopened (S12, 2026-11-28)
+
+Independent verification of `c28d658` found the fix correct but the test module
+broken headless: `test/test_properties_threads.py` imports `Properties` at module
+level, which pulls `utilities/screen_info.py`, whose class body calls `tk.Tk()`.
+`unittest discover` headless went from 32 OK to 23 tests with 1 import error, so
+the early-close guard does not exist headless at all. Blocker to fix: keep the
+module importable without a display, import the window where it is used, and pin
+the headless contract plus the process-exit contract with durable tests.
