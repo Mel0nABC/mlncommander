@@ -63,9 +63,15 @@ class Deleting(Gtk.Window):
 
     def cancel_deleting(self, button: Gtk.Button) -> None:
         """
-        Close dialog and return False
+        Close dialog and return False.
+
+        The future must be resolved here: the caller is awaiting it, and
+        returning without resolving left the deletion running while the
+        dialog stayed open forever.
         """
         self.dialog_response = False
+        if not self.future.done():
+            self.future.set_result(self.dialog_response)
 
     def finish_deleting(self) -> None:
         """

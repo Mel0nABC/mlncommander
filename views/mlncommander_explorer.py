@@ -2,6 +2,7 @@
 #
 # SPDX-License-Identifier: MIT
 from utilities.i18n import _
+from utilities.safe_path import safe_child, sanitize_download_name
 from views.pop_up_windows.contextual_menu import ContextBox
 from utilities.file_manager import File_manager
 from utilities.log_manager import LogManager
@@ -15,9 +16,10 @@ import threading
 import time
 import os
 import gi
-from gi.repository import Gtk, Gdk, GLib, Gio, GObject, Pango
 
 gi.require_version("Gtk", "4.0")
+
+from gi.repository import Gtk, Gdk, GLib, Gio, GObject, Pango  # noqa: E402
 
 
 class Explorer(Gtk.ColumnView):
@@ -677,32 +679,42 @@ class Explorer(Gtk.ColumnView):
 
     def drop_from_url(self, value: Gdk.FileList) -> None:
         import urllib.request
+        from urllib.parse import urlparse
 
         url = value.get_uri()
-        file_name = os.path.basename(url)
+        url_name = urlparse(url).path.split("/")[-1]
+
         req = urllib.request.Request(url, method="HEAD")
-        with urllib.request.urlopen(req) as resp:
+
+        with urllib.request.urlopen(req, timeout=30) as resp:
             headers = resp.headers
             content_disp = headers.get("Content-Disposition")
-            file_size = int(headers.get("Content-Length"))
-            # file_type = headers.get("Content-Type")
+            raw_size = headers.get("Content-Length")
+
             if content_disp and "filename=" in content_disp:
-                file_name = content_disp.split("filename=")[1].strip('"')
+                raw_name = content_disp.split("filename=", 1)[1]
             else:
-                # Usar último segmento de la URL
-                from urllib.parse import urlparse
+                raw_name = urlparse(resp.geturl()).path.split("/")[-1]
 
-                path = urlparse(resp.geturl()).path
-                file_name = path.split("/")[-1]
-
-        dst_file = Path(f"{self.actual_path}/{file_name}")
-        dst_dir = dst_file.parent
+        # The server decides this name: reduce it to a safe file name before
+        # it ever reaches the destination path.
+        file_name = sanitize_download_name(raw_name, url_name)
 
         if not file_name:
             self.action.show_msg_alert(
                 self.win, _("La url no llega a un archivo")
             )
             return
+
+        dst_file = safe_child(self.actual_path, file_name)
+
+        if dst_file is None:
+            self.action.show_msg_alert(
+                self.win, _("El nombre del archivo no es válido")
+            )
+            return
+
+        dst_dir = dst_file.parent
 
         if dst_file.exists():
             self.action.show_msg_alert(
@@ -711,19 +723,83 @@ class Explorer(Gtk.ColumnView):
             )
             return
 
-        dst_free_size = shutil.disk_usage(dst_dir).free
+        try:
+            file_size = int(raw_size) if raw_size else 0
+        except (TypeError, ValueError):
+            file_size = 0
 
-        if dst_free_size < file_size:
-            self.action.show_msg_alert(
+        if file_size:
+            dst_free_size = shutil.disk_usage(dst_dir).free
+
+            if dst_free_size < file_size:
+                self.action.show_msg_alert(
+                    self.win,
+                    _(
+                        "No tiene espacio suficiente para descargar"
+                        " este fichero"
+                    ),
+                )
+                return
+
+        # Downloading inside the handler froze the window for the whole
+        # transfer; the refresh now happens from the worker.
+        threading.Thread(
+            target=self.download_url_file,
+            args=(url, dst_file, dst_dir),
+            daemon=True,
+        ).start()
+
+    def download_url_file(
+        self, url: str, dst_file: Path, dst_dir: Path
+    ) -> None:
+        """
+        Download `url` into `dst_file` off the main loop
+
+        The main loop checks whether the destination exists before the
+        worker starts, so two drops of the same name can both pass that
+        check. The worker therefore claims the destination itself with
+        O_EXCL: only the worker that created the file may write it, and
+        only that worker may remove it when the transfer fails.
+        """
+        import urllib.request
+
+        try:
+            # 0o666 is what urlretrieve would create the file with
+            fd = os.open(
+                dst_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666
+            )
+        except FileExistsError:
+            # Another drop already owns this name; leave its file alone
+            GLib.idle_add(
+                self.action.show_msg_alert,
                 self.win,
-                _("No tiene espacio suficiente para descargar este fichero"),
+                _("El fichero que intenta descarga ya existe"),
+            )
+            return
+        except OSError as e:
+            GLib.idle_add(
+                self.action.show_msg_alert,
+                self.win,
+                f"{_('No se pudo descargar el archivo')}\n{e}",
             )
             return
 
-        urllib.request.urlretrieve(url, dst_file)
+        os.close(fd)
+
+        try:
+            urllib.request.urlretrieve(url, dst_file)
+        except Exception as e:
+            # Only the destination this worker claimed is removed
+            dst_file.unlink(missing_ok=True)
+            GLib.idle_add(
+                self.action.show_msg_alert,
+                self.win,
+                f"{_('No se pudo descargar el archivo')}\n{e}",
+            )
+            return
 
         if dst_file.exists():
-            self.load_new_path(dst_dir)
+            GLib.idle_add(self.load_new_path, dst_dir)
 
     def drop_from_local_file(self, value: Gdk.FileList) -> None:
         from utilities.my_copy_or_move import MyCopyMove
@@ -748,7 +824,7 @@ class Explorer(Gtk.ColumnView):
             selected_items,
             self.win,
             "copiar",
-            False,
+            True,
         )
 
         GLib.idle_add(explorer_src.load_new_path, old_src_path)

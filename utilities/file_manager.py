@@ -9,11 +9,11 @@ from threading import Thread
 from queue import Empty
 import subprocess
 from pathlib import Path
-import time
 import shutil
 import pwd
 import grp
 import stat
+import re
 import os
 import gi
 from gi.repository import Gio, Gtk, GLib
@@ -22,6 +22,37 @@ gi.require_version("Gtk", "4.0")
 
 
 class File_manager:
+
+    # A sudo that keeps re-prompting never closes the pty, so the read needs
+    # a deadline: `SUDO_TIMEOUT` bounds every wait for output, and a child
+    # that exceeds it is terminated instead of hanging the caller thread.
+    # A wrong password is caught by its re-prompt within milliseconds, so this
+    # deadline is only the last-resort guard against a stuck sudo. It must stay
+    # generous: killing a legitimate silent `chown -R` halfway leaves the tree
+    # half-changed, which is worse than waiting for a real command to finish.
+    SUDO_TIMEOUT = 300.0
+    SUDO_KILL_GRACE = 5.0
+    SUDO_READ_CHUNK = 1024
+    # sudo asks for the password once, and asks again after rejecting it. The
+    # prompt is recognised by its own shape, never by a phrase a command could
+    # print, and `SUDO_CHILD_LOCALE` pins the child locale so this line is the
+    # untranslated message whatever locale the user runs the application in.
+    SUDO_PROMPT = re.compile(r"\[sudo\] password for [^\n:]*: ")
+    SUDO_CHILD_LOCALE = {"LC_ALL": "C", "LANG": "C", "LANGUAGE": "C"}
+    # The fixed locale above is for sudo itself. The command it runs must
+    # report its own errors in the user's language again (S20), so the locale
+    # is re-applied for that command only, as one `env` assignment inside the
+    # argument vector. A locale is one token of letters, digits and `.@_-`
+    # that starts with a letter or digit, so a value taken from the environment
+    # can never split into extra arguments nor look like an `env` option and
+    # never reaches a shell; anything else falls back to a fixed UTF-8 one.
+    LOCALE_ENV_VARS = ("LC_ALL", "LC_MESSAGES", "LANG")
+    LOCALE_TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9.@_-]{0,63}")
+    LOCALE_FALLBACK = "C.UTF-8"
+    # Locales that are already untranslated: sudo's forced locale is the
+    # caller's locale, so there is nothing to restore and no assignment is
+    # added to the vector.
+    LOCALE_UNTRANSLATED = ("C", "POSIX")
 
     def __init__(self):
         self.STOP_PROCESS = False
@@ -50,13 +81,12 @@ class File_manager:
             p.start()
 
             try:
-                msg = q.get()
+                msg = q.get(timeout=60)
             except Empty:
-
-                if p.exitcode == 0:
-                    return True
-                else:
-                    return False
+                # threading.Thread has no exitcode attribute and the previous
+                # branch was unreachable with a blocking read
+                print(f"Timeout listing {path}")
+                return False
 
             if msg["status"]:
                 ordered_list = msg["data"]
@@ -221,7 +251,8 @@ class File_manager:
         self, win: Gtk.Window = None, path_list: list[PropertiesEnty] = None
     ) -> bool:
         try:
-            cmd_to_execute = ""
+            commands = []
+            needs_password = False
             for propertieenty in path_list:
                 path = Path(propertieenty.path)
                 permissions = propertieenty.permissions
@@ -281,21 +312,25 @@ class File_manager:
                 st = os.stat(path)
                 file_user_id = st.st_uid
 
-                recursive_str = " "
+                argv = ["chmod"]
                 if propertieenty.recursive:
-                    recursive_str += " -R "
+                    argv.append("-R")
+                argv.extend([mode_str, str(path)])
+                commands.append(argv)
 
-                cmd_to_execute += f"chmod{recursive_str}{mode_str} {path} && "
+                if actual_user_id != file_user_id:
+                    needs_password = True
 
-            cmd_to_execute = cmd_to_execute.rstrip(" &&")
+            if not commands:
+                return {
+                    "status": False,
+                    "msg": _("No hay ninguna ruta válida"),
+                }
 
-            with_pass = not actual_user_id == file_user_id
-
-            return self.execute_cmd(win, cmd_to_execute, with_pass)
+            return self.execute_cmds(win, commands, needs_password)
 
         except PermissionError as e:
-            return {"status": False, "msg": e}
-        return {"status": True, "msg": True}
+            return {"status": False, "msg": str(e)}
 
     def change_owner_group(
         self, win: Gtk.Window, path_list: list[Path]
@@ -322,7 +357,8 @@ class File_manager:
                         except KeyError:
                             return {
                                 "status": False,
-                                "msg": _(f"El usuario {user_str}, no existe"),
+                                "msg": f"{_('El usuario no existe')}: "
+                                f"{user_str}",
                             }
 
                         try:
@@ -330,128 +366,370 @@ class File_manager:
                         except KeyError:
                             return {
                                 "status": False,
-                                "msg": _(f"El grupo {group_str}, no existe"),
+                                "msg": f"{_('El grupo no existe')}: "
+                                f"{group_str}",
                             }
 
                         filtered_list.append(propertyenty)
 
-            cmd_to_execute = ""
-            recursive_str = ""
+            commands = []
             for propertyenty in filtered_list:
 
-                user_name = propertyenty.user_name
-                group_name = propertyenty.group_name
-                path = propertyenty.path
-
+                argv = ["chown"]
                 if propertyenty.recursive:
-                    recursive_str = "-R"
+                    argv.append("-R")
 
-                cmd_to_execute += (
-                    f"chown {recursive_str} "
-                    f"{user_name}:{group_name} {path} && "
+                argv.append(
+                    f"{propertyenty.user_name}:{propertyenty.group_name}"
                 )
+                argv.append(str(propertyenty.path))
+                commands.append(argv)
 
-            cmd_to_execute = cmd_to_execute.rstrip(" &&")
+            if not commands:
+                return {
+                    "status": False,
+                    "msg": _("No hay ninguna ruta válida"),
+                }
 
-            return self.execute_cmd(win, cmd_to_execute, True)
+            return self.execute_cmds(win, commands, True)
 
         except PermissionError as e:
-            return {"status": False, "msg": e}
+            return {"status": False, "msg": str(e)}
+
+    def execute_cmds(
+        self, win: Gtk.Window, commands: list[list[str]], with_pass: bool
+    ) -> dict:
+        """
+        Run several argument vectors in order, stopping at the first failure
+        """
+        for argv in commands:
+            result = self.execute_cmd(win, argv, with_pass)
+
+            if not result["status"]:
+                return result
+
+        return {"status": True, "msg": True}
+
+    def ask_password(self, win: Gtk.Window) -> str | None:
+        """
+        Ask the user for a password. Returns None when cancelled.
+        """
+        q = Queue()
+
+        def work(win: Gtk.Window, q: Queue) -> None:
+            from views.pop_up_windows.password_entry import PasswordWindow
+
+            PasswordWindow(win, q, _("Root privileges required"))
+
+        GLib.idle_add(work, win, q)
+        answer = q.get().get("msg") or ""
+
+        if str(answer).strip().lower() in ("cancel", ""):
+            return None
+
+        return str(answer)
 
     def execute_cmd(
-        self, win: Gtk.Window, cmd_to_execute: str, with_pass: bool
+        self, win: Gtk.Window, argv: list[str], with_pass: bool
     ) -> dict:
-        if not shutil.which("pkexec"):
-            cmd_to_execute = f"'{cmd_to_execute}'"
-            # When pkexec is not available to request the password.
-            q = Queue()
+        """
+        Run a command without a shell.
 
-            passwd = ""
-            with_root_str = ""
-            if with_pass:
+        Only an argument vector is accepted: a file name containing `;`,
+        `$(...)` or spaces stays a single argument and can never be
+        interpreted as shell syntax.
+        """
+        if not isinstance(argv, (list, tuple)) or not argv:
+            return {"status": False, "msg": _("Comando no válido")}
 
-                def work(win, q):
-                    from views.pop_up_windows.password_entry import (
-                        PasswordWindow,
-                    )
+        argv = [str(part) for part in argv]
 
-                    PasswordWindow(
-                        win, q, "Es necesario que te identifique como root"
-                    )
+        if shutil.which("pkexec"):
+            cmd = (["pkexec"] + argv) if with_pass else argv
 
-                GLib.idle_add(work, win, q)
-                passwd = q.get()["msg"]
-                with_root_str = "sudo -S "
+            res = subprocess.run(cmd, capture_output=True, text=True)
 
-                if passwd.lower() == "cancel":
-                    return {"status": False, "msg": "Operación cancelada"}
+            if res.returncode != 0:
+                return {"status": False, "msg": res.stderr.strip()}
 
-            exec_str = (
-                "faillock --user $(whoami) --reset;"
-                f"echo '{passwd}' | "
-                f"{with_root_str}bash -c {cmd_to_execute};"  # noqa: E501
-                "sudo -k;"
-                " exit\n"
-            )
+            return {"status": True, "msg": True}
 
-            return self.exec_tty_cmd(exec_str)
-        else:
-            if with_pass:
-                cmd = ["pkexec", "bash", "-c"]
-            else:
-                cmd = ["bash", "-c"]
+        # No polkit available: ask for the password and feed it on stdin
+        if with_pass:
+            passwd = self.ask_password(win)
 
-            cmd.append(cmd_to_execute)
+            if passwd is None:
+                return {"status": False, "msg": _("Operación cancelada")}
 
-        res = subprocess.run(cmd, capture_output=True, text=True)
+            return self.run_with_sudo(argv, passwd)
+
+        res = subprocess.run(argv, capture_output=True, text=True)
 
         if res.returncode != 0:
-            return {"status": False, "msg": res.stderr}
+            return {"status": False, "msg": res.stderr.strip()}
 
         return {"status": True, "msg": True}
 
-    def exec_tty_cmd(self, exec_str: str):
+    def run_with_sudo(
+        self, argv: list[str], passwd: str, spawn=None
+    ) -> dict:
+        """
+        Run `argv` under sudo, writing the password to a pty.
 
+        The password is never part of the command line nor of a shell
+        string, so it cannot be exposed in the process list, and the pty echo
+        is off so it never comes back in the output. A wrong password makes
+        sudo ask for it again instead of closing the pty, so the read stops
+        on that second prompt; every other wait is bounded by `SUDO_TIMEOUT`
+        and the child is always reaped. Both pty descriptors are closed on
+        every path, including a `spawn` that never starts.
+
+        sudo keeps the fixed untranslated locale so its re-prompt stays
+        recognisable, and the command itself gets the user's locale back
+        through `privileged_argv`.
+        """
         import pty
 
+        spawn = spawn or subprocess.Popen
         master_fd, slave_fd = pty.openpty()
-        cmd = ["bash"]
-        process = subprocess.Popen(
-            cmd,
-            stdin=slave_fd,
-            stdout=slave_fd,
-            stderr=slave_fd,
-            text=True,
-        )
 
-        # Wait a bit for the initial prompt to appear
-        time.sleep(0.2)
-
-        os.write(master_fd, exec_str.encode())
-        os.close(slave_fd)
-        while process.poll() is None:
+        try:
             try:
-                output = os.read(master_fd, 1024)
-                if not output:
-                    break
-                text = output.decode("utf-8")
+                self.disable_password_echo(slave_fd)
+                process = spawn(
+                    ["sudo", "-S", "-k", "--"]
+                    + self.privileged_argv(argv),
+                    stdin=slave_fd,
+                    stdout=slave_fd,
+                    stderr=slave_fd,
+                    text=True,
+                    env=self.sudo_child_env(),
+                )
+            except Exception as error:
+                # Any failure to start is reported, never raised, and still
+                # leaves no descriptor behind.
+                return {"status": False, "msg": str(error)}
+            finally:
+                # The child holds its own copy of the slave now. This copy is
+                # closed here exactly once: keeping it open would stop the
+                # master read from ever seeing EOF.
+                self.close_descriptor(slave_fd)
 
-                if (
-                    "sudo: no password was provided" in text
-                    or "incorrect password" in text
-                ):
-                    return {
-                        "status": False,
-                        "msg": _("Password incorrecto"),
-                    }
-                    break
+            output, rejected = self.answer_password(
+                master_fd, process, passwd
+            )
+
+            return self.sudo_result(process.returncode, output, rejected)
+        finally:
+            self.close_descriptor(master_fd)
+
+    def answer_password(self, master_fd: int, process, passwd: str) -> tuple:
+        """
+        Write the password and read until the child ends or rejects it.
+
+        The child is reaped here, so a rejected password, a stuck child and
+        a clean exit all leave no zombie behind.
+        """
+        try:
+            try:
+                os.write(master_fd, (passwd + "\n").encode())
             except OSError:
-                continue
+                pass
 
-        return {"status": True, "msg": True}
+            return self.read_sudo_output(master_fd, process)
+        finally:
+            self.reap_process(process)
+
+    @staticmethod
+    def close_descriptor(fd: int) -> None:
+        """Close `fd`, ignoring a descriptor that is already gone."""
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+    def sudo_child_env(self) -> dict:
+        """
+        Environment of the sudo child: this process's, with a fixed locale.
+
+        sudo translates its own messages in 34 locales, so a prompt-based
+        detection would need a table of them. Instead the child runs with an
+        untranslated locale (`LC_ALL` outranks every other locale variable)
+        and sudo's prompt is the same English line everywhere. The password
+        is never part of this environment, and the command gets the user's
+        locale back through the argument vector, not through this mapping.
+        """
+        env = dict(os.environ)
+        env.update(self.SUDO_CHILD_LOCALE)
+
+        return env
+
+    def requested_locale(self) -> str | None:
+        """
+        The locale the user runs the application in, or None when unset.
+
+        `LC_ALL` outranks `LC_MESSAGES`, which outranks `LANG`, exactly as
+        the C library resolves them. An empty value counts as unset.
+        """
+        for name in self.LOCALE_ENV_VARS:
+            value = os.environ.get(name)
+            if value:
+                return value
+
+        return None
+
+    def command_locale(self) -> str | None:
+        """
+        The locale to restore for the privileged command, or None.
+
+        A value is only used when it is a single safe token: anything else
+        (shell syntax, whitespace, an option-looking value, an over-long
+        value) falls back to a fixed locale instead of being passed on. An
+        already untranslated locale is left alone, because sudo's forced
+        locale already is the caller's locale.
+        """
+        requested = self.requested_locale()
+
+        if requested is None:
+            return None
+
+        if not self.LOCALE_TOKEN.fullmatch(requested):
+            return self.LOCALE_FALLBACK
+
+        if requested in self.LOCALE_UNTRANSLATED:
+            return None
+
+        return requested
+
+    def privileged_argv(self, argv: list[str]) -> list[str]:
+        """
+        The command vector to run after `sudo -S -k --`, with its locale.
+
+        sudo keeps the untranslated locale, so the command is started through
+        `env` with one validated `LC_ALL` assignment. The assignment is built
+        here as a single argument: no shell is involved, user data is never
+        interpolated, and an unsafe environment value becomes the fallback
+        locale instead of extra arguments. The password is not part of it.
+        """
+        command = [str(part) for part in argv]
+        locale = self.command_locale()
+
+        if locale is None:
+            return command
+
+        return ["env", f"LC_ALL={locale}"] + command
+
+    def disable_password_echo(self, slave_fd: int) -> None:
+        """
+        Stop the pty line discipline from echoing the password back.
+
+        Without this the password written to the master would be echoed by
+        the terminal and end up in the failure message shown to the user.
+        """
+        import termios
+
+        try:
+            attributes = termios.tcgetattr(slave_fd)
+            attributes[3] &= ~(termios.ECHO | termios.ECHOE | termios.ECHOK)
+            termios.tcsetattr(slave_fd, termios.TCSANOW, attributes)
+        except termios.error:
+            # Without a termios layer the read is still bounded below.
+            pass
+
+    def read_sudo_output(self, master_fd: int, process) -> tuple:
+        """
+        Read the child output until it ends, it stalls or it re-prompts.
+
+        Every wait for output is bounded by `SUDO_TIMEOUT`, and a password
+        re-prompt stops the read at once instead of waiting for input that
+        will never be written. Returns the decoded output and whether sudo
+        had already rejected the password.
+        """
+        import select
+
+        collected = b""
+
+        while True:
+            try:
+                ready, _, _ = select.select(
+                    [master_fd], [], [], self.SUDO_TIMEOUT
+                )
+            except OSError:
+                break
+
+            if not ready:
+                # No output within the deadline: the child is waiting for
+                # something that will never arrive, such as a second
+                # password. The caller terminates it.
+                break
+
+            try:
+                chunk = os.read(master_fd, self.SUDO_READ_CHUNK)
+            except OSError:
+                break
+
+            if not chunk:
+                break
+
+            collected += chunk
+            output = collected.decode("utf-8", errors="replace")
+
+            if self.answered_wrong_password(output):
+                return output, True
+
+        return collected.decode("utf-8", errors="replace"), False
+
+    def answered_wrong_password(self, output: str) -> bool:
+        """
+        True when sudo already asked for the password again.
+
+        sudo writes its prompt before reading the password and writes it
+        again after rejecting it, so the rejection is a second prompt at the
+        very end of the output: sudo is waiting for input, so nothing
+        follows it. Command output that merely mentions a phrase sudo also
+        uses, or even a command that prints a prompt-shaped line of its own,
+        does not end that way, so neither can stop a running command nor turn
+        a finished command into a wrong password.
+        """
+        prompts = list(self.SUDO_PROMPT.finditer(output))
+
+        return len(prompts) > 1 and output.endswith(prompts[-1].group(0))
+
+    def reap_process(self, process) -> None:
+        """
+        Terminate the child when it is still alive and always reap it.
+
+        A killed but never waited child stays a zombie and keeps the pty
+        open, so both the termination and the wait happen here.
+        """
+        if process.poll() is None:
+            process.terminate()
+
+            try:
+                process.wait(timeout=self.SUDO_KILL_GRACE)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+        else:
+            process.wait()
+
+    def sudo_result(
+        self, returncode: int | None, output: str, rejected: bool = False
+    ) -> dict:
+        """Map the child result to the outcome the caller already shows."""
+        if returncode == 0:
+            return {"status": True, "msg": True}
+
+        if rejected:
+            return {"status": False, "msg": _("Password incorrecto")}
+
+        return {
+            "status": False,
+            "msg": output.strip() or _("La operación falló"),
+        }
 
     def properties_path_list(
-        self, path_list: list[Path], loading_label: Gtk.Label
+        self, path_list: list[Path], progress_callback=None
     ) -> dict:
         folders = 0
         files = 0
@@ -460,7 +738,7 @@ class File_manager:
         for path in path_list:
             if self.STOP_PROCESS:
                 break
-            result = self.properties_path(path, loading_label)
+            result = self.properties_path(path, progress_callback)
 
             folders += result["folders"]
             files += result["files"]
@@ -468,7 +746,7 @@ class File_manager:
 
         return {"folders": folders, "files": files, "total_size": total_size}
 
-    def properties_path(self, path: Path, loading_label: Gtk.Label) -> dict:
+    def properties_path(self, path: Path, progress_callback=None) -> dict:
 
         if path.is_dir():
             folders = 0
@@ -478,7 +756,8 @@ class File_manager:
             for f in path.rglob("*"):
                 if self.STOP_PROCESS:
                     break
-                GLib.idle_add(loading_label.set_text, str(f.name))
+                if progress_callback is not None:
+                    progress_callback(str(f.name))
                 if f.is_file():
                     size += f.stat().st_size
                     files += 1
@@ -538,11 +817,6 @@ class File_manager:
         self, win: Gtk.ApplicationWindow, path: Path, mount: bool
     ) -> dict:
 
-        cmd = ""
+        argv = ["mount" if mount else "umount", str(path)]
 
-        if mount:
-            cmd = f"mount {path}"
-        else:
-            cmd = f"umount {path}"
-
-        return self.execute_cmd(win, cmd, True)
+        return self.execute_cmd(win, argv, True)

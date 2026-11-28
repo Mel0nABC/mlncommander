@@ -6,7 +6,6 @@
 
 todo.list
 config.conf
-pyproject.toml
 App.spec
 log/mlncommander.log
 tmp/
@@ -77,8 +76,6 @@ Pipfile.lock
 
 locales/lenguaje_template.pot
 lenguaje_template.pot
-.gitignore
 tmp/bomb.zip
 tmp/comprimido.zip
 tmp/dummy.txt
-utilities/compression.py

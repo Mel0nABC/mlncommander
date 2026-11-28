@@ -1,0 +1,6 @@
+# SPDX-FileCopyrightText: 2025 Mel0nABC
+#
+# SPDX-License-Identifier: MIT
+#
+# Test-only dependencies. The runtime requirements live in requirements.txt.
+pytest==8.4.2

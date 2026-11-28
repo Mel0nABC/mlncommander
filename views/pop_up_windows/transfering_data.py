@@ -51,6 +51,8 @@ class Transfering(Gtk.Window):
         self.src_size = 0
         self.dst_size = 0
         self.old_dst_size = 0
+        # Baseline of the speed measurement: bytes and monotonic instant
+        self.last_speed_time = None
         self.src_info = None
         self.dst_info = None
         self.time_file = None
@@ -128,6 +130,9 @@ class Transfering(Gtk.Window):
         self.time_file = time.time()
         self.src_info = src_info
         self.dst_info = dst_info
+        # A new file restarts the speed measurement
+        self.old_dst_size = 0
+        self.last_speed_time = None
 
     def update_labels(self, src_size_text: Path, dst_size_text: Path) -> None:
         """
@@ -143,32 +148,52 @@ class Transfering(Gtk.Window):
                 self.src_size = int(src_size_text)
                 self.dst_size = int(dst_size_text)
 
-                if self.src_size != 0:
-                    self.src_size = self.src_size / 1024 / 1024
-                if self.dst_size != 0:
-                    self.dst_size = self.dst_size / 1024 / 1024
+                if self.src_size > 0:
+                    self.progress.set_fraction(
+                        min(self.dst_size / self.src_size, 1.0)
+                    )
+                else:
+                    # An empty file has no fraction to show
+                    self.progress.set_fraction(0.0)
 
-                speed = self.dst_size - self.old_dst_size / 1024 / 1024
-                speed = f"{round(speed, 2)} Mbytes/s"
+                now = time.monotonic()
 
-                if speed == 0:
-                    speed = _("Espere ...")
+                if self.dst_size < self.old_dst_size:
+                    # Another file started: its bytes begin at zero again
+                    self.old_dst_size = self.dst_size
+                    self.last_speed_time = now
+                    self.lbl_size.set_text(_("Espere ..."))
+                    return
 
-                self.lbl_size.set_text(f"{speed}")
+                if self.last_speed_time is None:
+                    self.old_dst_size = self.dst_size
+                    self.last_speed_time = now
+                    self.lbl_size.set_text(_("Espere ..."))
+                    return
 
-                self.old_dst_size = int(dst_size_text)
+                elapsed = now - self.last_speed_time
+                moved = self.dst_size - self.old_dst_size
 
-                fraction = self.dst_size / self.src_size
+                if elapsed <= 0 or moved <= 0:
+                    self.lbl_size.set_text(_("Espere ..."))
+                    return
 
-                self.progress.set_fraction(fraction)
+                speed = moved / elapsed / 1024 / 1024
+
+                self.lbl_size.set_text(f"{round(speed, 2)} Mbytes/s")
+                self.old_dst_size = self.dst_size
+                self.last_speed_time = now
 
             time_now = time.time()
             if self.src_info and self.dst_info:
 
-                if self.src_info.stat().st_size < 100485760:
+                # The size arrives already measured: no stat of a network
+                # file in the GTK main context.
+                if int(src_size_text) < 100485760:
                     update_worker()
-
-                if (time_now - self.time_file) >= 1:
+                elif self.time_file is None or (
+                    time_now - self.time_file
+                ) >= 1:
                     update_worker()
 
         except Exception:
@@ -205,9 +230,15 @@ class Transfering(Gtk.Window):
         asyncio.ensure_future(response())
 
     def on_finish_close(self) -> None:
+        """
+        Close the window once the transfer ended.
+
+        The panel reload belongs to the copy, which schedules exactly one per
+        panel: reloading here listed a network directory synchronously while
+        the window closed, about a second per 1000 entries.
+        """
         self.finish_background()
         self.destroy()
-        self.dst_explorer.load_new_path(self.dst_explorer.actual_path)
         self.actions.set_explorer_to_focused(self.src_explorer, self.win)
 
     def to_background(self, button: Gtk.Button = None) -> None:

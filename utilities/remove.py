@@ -23,7 +23,6 @@ class Remove:
         self.action = Actions()
         self.access_control = AccessControl()
         self.dialog_deleting = None
-        self.stop_deleting = False
 
     def on_delete(
         self,
@@ -45,6 +44,7 @@ class Remove:
                  intentar eliminar la ubicacion seleccionada"""
                 ),
             )
+            return
 
         selected_items = explorer_src.get_selected_items_from_explorer()[1]
 
@@ -77,17 +77,20 @@ class Remove:
         if not response:
             return
 
-        self.thread_update_deleting = threading.Thread(
-            target=self.delete_now,
-            args=(selected_items, explorer_src, explorer_dst, parent),
-        )
+        # Each deletion owns its cancellation token. A later deletion
+        # cannot clear it, so a cancelled worker stays cancelled.
+        cancel_deleting = threading.Event()
 
         response = await self.create_dialog_deleting(
-            parent, explorer_src.actual_path
+            parent,
+            explorer_src,
+            explorer_dst,
+            selected_items,
+            cancel_deleting,
         )
 
         if not response:
-            self.stop_deleting = True
+            cancel_deleting.set()
             self.action.show_msg_alert(
                 parent,
                 _("Se detubo el proceso de borrado antes de finalizar."),
@@ -99,6 +102,8 @@ class Remove:
         explorer_src: Explorer,
         explorer_dst: Explorer,
         parent: Gtk.ApplicationWindow,
+        dialog_deleting: Deleting,
+        cancel_deleting: threading.Event,
     ) -> None:
         """
         Proccess to delete files or directorys, no undo option
@@ -121,7 +126,9 @@ class Remove:
                     parent,
                 ):
 
-                    self.stop_remove_dialog(explorer_src, explorer_dst)
+                    self.stop_remove_dialog(
+                        explorer_src, explorer_dst, dialog_deleting
+                    )
                     return
 
                 # Validates When a browser is inside a subdirectory
@@ -135,11 +142,21 @@ class Remove:
                             explorer_src.actual_path,
                         )
 
-                # To stop the thread if the delete is canceled
-                if self.stop_deleting:
+                # To stop this deletion if it was canceled. The token
+                # belongs to this worker only.
+                if cancel_deleting.is_set():
                     return
 
-                GLib.idle_add(self.dialog_deleting.update_labels, item)
+                GLib.idle_add(dialog_deleting.update_labels, item)
+
+                # A symlink must be removed as a link. Following it would
+                # delete the contents of whatever it points at.
+                if item.is_symlink():
+                    try:
+                        item.unlink()
+                    except Exception as e:
+                        self.show_delete_error(parent, "archivo", e)
+                    continue
 
                 if item.exists():
                     if item.is_dir():
@@ -152,44 +169,59 @@ class Remove:
                                     explorer_dst,
                                     parent,
                                 )
+                                if cancel_deleting.is_set():
+                                    return
                             item.rmdir()
                         except Exception as e:
-                            print(f"Error al eliminar directorio ❌ \n{e}")
-                            GLib.idle_add(
-                                self.action.show_msg_alert,
-                                parent,
-                                _(
-                                    f"Error al eliminar directorio ❌ \n{e}"  # noqa : E501
-                                ),
-                            )
+                            self.show_delete_error(parent, "directorio", e)
 
                     else:
                         try:
                             item.unlink()
                         except Exception as e:
-
-                            print(f" Error al eliminar archivo ❌\n{e}")
-                            GLib.idle_add(
-                                self.action.show_msg_alert,
-                                parent,
-                                _(
-                                    f"Error al eliminar archivo ❌\n{e}"  # noqa : E501
-                                ),
-                            )
+                            self.show_delete_error(parent, "archivo", e)
 
         delete_worker(selected_items, explorer_src, explorer_dst, parent)
         for item in selected_items:
             if not item.exists():
                 explorer_src.insert_log_line("DELETED", item, None)
-        self.stop_remove_dialog(explorer_src, explorer_dst)
+        self.stop_remove_dialog(
+            explorer_src,
+            explorer_dst,
+            dialog_deleting,
+            finish_deleting=not cancel_deleting.is_set(),
+        )
         GLib.idle_add(
             self.action.set_explorer_to_focused, explorer_src, parent
         )  # noqa : F501
 
-    def stop_remove_dialog(
-        self, explorer_src: Explorer, explorer_dst: Explorer
+    def show_delete_error(
+        self,
+        parent: Gtk.ApplicationWindow,
+        kind: str,
+        error: Exception,
     ) -> None:
-        GLib.idle_add(self.dialog_deleting.finish_deleting)
+        """
+        Report a failed deletion without leaking an untranslatable message
+        """
+        print(f"Error al eliminar {kind}: {error}")
+        GLib.idle_add(
+            self.action.show_msg_alert,
+            parent,
+            f"{_('Error al eliminar')} {kind}:\n{error}",
+        )
+
+    def stop_remove_dialog(
+        self,
+        explorer_src: Explorer,
+        explorer_dst: Explorer,
+        dialog_deleting: Deleting,
+        finish_deleting: bool = True,
+    ) -> None:
+        # A cancelled dialog is already closed by its cancel response;
+        # finishing it again would touch a widget that no longer exists.
+        if finish_deleting:
+            GLib.idle_add(dialog_deleting.finish_deleting)
         GLib.idle_add(explorer_src.load_new_path, explorer_src.actual_path)
         GLib.idle_add(explorer_src.scroll_to, 0, None, explorer_src.flags)
 
@@ -212,13 +244,32 @@ class Remove:
         return response
 
     async def create_dialog_deleting(
-        self, parent: Gtk.ApplicationWindow, src_info: Path
+        self,
+        parent: Gtk.ApplicationWindow,
+        explorer_src: Explorer,
+        explorer_dst: Explorer,
+        selected_items: list,
+        cancel_deleting: threading.Event,
     ) -> Future[bool]:
         """
         Creates dialog showing information about the file being deleted
         """
-        self.dialog_deleting = Deleting(parent, src_info)
+        self.dialog_deleting = Deleting(
+            parent, explorer_src.actual_path
+        )
+        dialog_deleting = self.dialog_deleting
+        self.thread_update_deleting = threading.Thread(
+            target=self.delete_now,
+            args=(
+                selected_items,
+                explorer_src,
+                explorer_dst,
+                parent,
+                dialog_deleting,
+                cancel_deleting,
+            ),
+        )
         self.thread_update_deleting.start()
-        self.dialog_deleting.update_labels(src_info)
-        response = await self.dialog_deleting.wait_response_async()
+        dialog_deleting.update_labels(explorer_src.actual_path)
+        response = await dialog_deleting.wait_response_async()
         return response

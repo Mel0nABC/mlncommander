@@ -50,6 +50,7 @@ class Properties(Gtk.Window):
         self.thread_list = self.information.list_thread
 
         permissions = Permissions(self, self.path_list, self.information)
+        self.permissions = permissions
 
         notebook.append_page(self.information, Gtk.Label.new(_("Información")))
         notebook.append_page(permissions, Gtk.Label.new(_("Permisos")))
@@ -68,17 +69,18 @@ class Properties(Gtk.Window):
 
         def on_unrealize(widget: Gtk.Window) -> None:
 
-            self.thread_header
-            self.thread_list
-
             explorer_1 = self.win.explorer_1
             explorer_2 = self.win.explorer_2
 
             explorer_1.load_new_path(explorer_1.actual_path)
             explorer_2.load_new_path(explorer_2.actual_path)
 
-            # Stop loading data process
-            self.information.file_manager.set_stop(True)
+            # Stop both scans through the shared stop flag and drop every
+            # queued UI update. The worker threads are daemons and are never
+            # joined from the main context. The permissions poller follows
+            # this close through its stop listener.
+            self.information.stop()
+            self.permissions.stop()
 
         self.connect("unrealize", on_unrealize)
 
