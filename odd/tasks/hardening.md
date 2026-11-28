@@ -87,6 +87,11 @@ S19. Found by independent verification of T14: the wrong-password markers are
      and command output that merely contains a marker-like phrase must never stop a
      running command or turn a success into "Password incorrecto".
 
+S20. User decision after T15: a privileged command must still report its own errors in
+     the user's language, while sudo itself keeps answering in the fixed untranslated
+     locale the wrong-password detection depends on. The password must still never
+     appear in argv, shell text or failure output, and no shell may be involved.
+
 ## Tasks
 
 | ID | Task | Specs | Route | Commit |
@@ -106,6 +111,7 @@ S19. Found by independent verification of T14: the wrong-password markers are
 | T13 | Download to an exclusive destination without deleting another worker's file | S9, S17 | scoped worker | `3ad1ab5` |
 | T14 | Bounded sudo password read with a real wrong-password outcome | S9, S18 | scoped worker | `3611d1e` |
 | T15 | Catch a re-prompt in any locale without killing a running command | S9, S19 | scoped worker | `7a00656` |
+| T16 | Keep the user locale for privileged command output while sudo stays untranslated | S9, S20 | scoped worker | pending |
 
 ### Delivery shape
 
