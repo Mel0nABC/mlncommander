@@ -81,6 +81,12 @@ S18. Attribution of escalated R3-001: `utilities/file_manager.py` writes the sud
      password makes sudo re-prompt and the read blocks forever. A wrong password
      must end with the visible "Password incorrecto" outcome in bounded time.
 
+S19. Found by independent verification of T14: the wrong-password markers are
+     English-only, so under a localized sudo the re-prompt is missed and the caller
+     waits out the whole deadline. A wrong password must be recognised in any locale,
+     and command output that merely contains a marker-like phrase must never stop a
+     running command or turn a success into "Password incorrecto".
+
 ## Tasks
 
 | ID | Task | Specs | Route | Commit |
@@ -99,6 +105,7 @@ S18. Attribution of escalated R3-001: `utilities/file_manager.py` writes the sud
 | T12 | Per-deletion cancel token instead of a shared reset flag | S9, S16 | scoped worker | `faa196e` |
 | T13 | Download to an exclusive destination without deleting another worker's file | S9, S17 | scoped worker | `3ad1ab5` |
 | T14 | Bounded sudo password read with a real wrong-password outcome | S9, S18 | scoped worker | `3611d1e` |
+| T15 | Catch a re-prompt in any locale without killing a running command | S9, S19 | scoped worker | pending |
 
 ### Delivery shape
 
@@ -345,3 +352,17 @@ Read-only attribution against base b3534e6. All three are candidate-caused:
   wrong-password path is still detected by its markers in milliseconds.
 - Evidence: `pytest -o addopts="" -q` -> 61 passed, 12 subtests; headless
   `unittest discover -s test` -> Ran 60, OK (skipped=6).
+
+### T14 verification outcome (2026-11-28)
+
+- S16 MET: per-deletion event, per-call dialog, no shared cancellable flag left in
+  the delete path; probes in both directions.
+- S17 MET: exclusive claim, symlink target untouched, own partial removed only;
+  residuals are the same class as base (a hard death leaves a stale partial).
+- S18 NOT MET for non-English locales: sudo's "Sorry, try again." is translated in
+  34 locales, so the markers missed it and the read waited the full 300 s, returning
+  raw sudo text instead of "Password incorrecto".
+- Advisories to fix in T15: a marker phrase inside command output stops a running
+  command and reports a false wrong password; an injected `spawn` raising a
+  non-OSError leaks `master_fd`.
+- Mutation checks confirmed the three new test modules are non-vacuous.
