@@ -275,7 +275,8 @@ class Information(Gtk.Box):
         if result is None:
             return
 
-        self.result_total_files = result
+        # Hand the result over only: `show_summary` owns this attribute and
+        # stores it in the main context, so there is one writer.
         self.dispatcher.post(self.show_summary, result)
 
     def worker_paths(self) -> None:
@@ -293,6 +294,8 @@ class Information(Gtk.Box):
         label.set_text(name)
 
     def show_summary(self, result: dict) -> None:
+        # Single owner of the summary: this runs in the main context, so
+        # the permissions page can read the value without racing a worker.
         self.result_total_files = result
 
         self.loading_header_spinner.stop()

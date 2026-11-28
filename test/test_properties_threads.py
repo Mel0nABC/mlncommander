@@ -646,6 +646,78 @@ class PermissionsSummaryTest(unittest.TestCase):
             self.assertFalse(permissions.dispatcher.alive)
 
 
+@unittest.skipUnless(
+    GTK_DISPLAY_AVAILABLE, "needs a GTK display for the properties widgets"
+)
+class SummaryOwnershipTest(unittest.TestCase):
+    """
+    The summary result has a single owner: the main context. The scan worker
+    publishes it and never stores it, and the permissions page only observes
+    it after that dispatch.
+    """
+
+    EXPECTED = {"folders": 1, "files": 1, "total_size": 3}
+
+    def setUp(self):
+        self.tmp = TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        (self.root / "file").write_text("abc")
+        (self.root / "folder").mkdir()
+        self.main_window = StubMainWindow(self.root)
+        self.addCleanup(self.close_window)
+        self.information = None
+        self.permissions = None
+
+    def close_window(self) -> None:
+        if self.permissions is not None:
+            self.permissions.stop()
+            self.permissions = None
+        if self.information is not None:
+            self.information.stop()
+            self.information = None
+        self.main_window.destroy()
+        _drain_main_context()
+
+    def test_the_worker_never_stores_the_summary_itself(self):
+        with mock.patch.object(
+            Properties_scanner,
+            "scan_summary",
+            lambda scanner, target: dict(self.EXPECTED),
+        ):
+            self.information = Information(self.main_window, [self.root])
+            self.information.header_thread.join(30)
+
+            self.assertFalse(self.information.header_thread.is_alive())
+            # The worker finished, but only the main context may store it.
+            self.assertIsNone(
+                self.information.result_total_files,
+                "the scan worker stored the summary off the main context",
+            )
+
+            self.permissions = Permissions(
+                self.main_window, [self.root], self.information
+            )
+            # Several poll intervals while the main context never runs: the
+            # permissions page cannot observe a value nobody dispatched yet.
+            time.sleep(3 * Permissions.POLL_INTERVAL)
+            self.assertIsNone(
+                self.permissions.result_total_files,
+                "the permissions page observed the summary before the "
+                "main context published it",
+            )
+            self.assertFalse(summary_is_rendered(self.permissions))
+
+            rendered = pump_gui(
+                lambda: self.permissions.result_total_files is not None
+            )
+
+        self.assertTrue(rendered, "the permissions summary never arrived")
+        self.assertEqual(self.information.result_total_files, self.EXPECTED)
+        self.assertEqual(self.permissions.result_total_files, self.EXPECTED)
+        self.assertTrue(summary_is_rendered(self.permissions))
+
+
 EARLY_CLOSE_DRIVER = '''
 """Open the properties view on a large tree, close it early, report threads.
 

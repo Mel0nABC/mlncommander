@@ -20,6 +20,7 @@ import os
 import shutil
 import asyncio
 import threading
+import time
 
 
 gi.require_version("Gtk", "4.0")
@@ -27,6 +28,16 @@ from gi.repository import GLib, Gtk  # noqa: E402
 
 
 class MyCopyMove:
+
+    #: Seconds to wait for the copy worker before treating it as stuck.
+    #: The wait runs in a transfer thread, never in the GTK main context.
+    RESULT_TIMEOUT = 300.0
+    #: Seconds between two reads of the result queue.
+    RESULT_POLL = 0.2
+    #: True when the last wait gave up because the worker stayed silent.
+    #: A silent wait is not proof that the copy failed: the worker may still
+    #: be writing, so its destination must never be deleted.
+    copy_wait_timed_out = False
 
     def __init__(self):
         self.action = Actions()
@@ -368,21 +379,62 @@ class MyCopyMove:
         """
         Read the copy worker result without ever blocking forever.
 
-        Returns None when the worker died without posting a result, so
-        the caller always ends up with a user-visible outcome.
+        Returns None when the worker died without posting a result, when
+        the copy was asked to stop, or when the worker stayed alive but
+        made no progress for `RESULT_TIMEOUT` seconds, which is what a
+        call blocked in a network filesystem looks like. Progress is the
+        destination growing: a long copy that keeps writing is not silent
+        and is never reported as stuck.
+
+        The caller turns None into a visible outcome, so a copy always ends
+        with one. Only a timeout leaves the destination in place, because
+        the worker may still hold it open.
         """
+        self.copy_wait_timed_out = False
+        deadline = time.monotonic() + self.RESULT_TIMEOUT
+        watched_size = self.copy_progress_size()
+
         while True:
             try:
-                return self.q.get(timeout=0.2)
+                # A short bounded read: the queue flushes through a feeder
+                # thread, so the result of a finished worker can land a
+                # moment after it dies.
+                return self.q.get(timeout=self.RESULT_POLL)
             except Empty:
                 if self.stop_all:
                     return None
 
                 if self.thread_copy is None or not self.thread_copy.is_alive():
                     try:
-                        return self.q.get(timeout=0.2)
+                        return self.q.get(timeout=self.RESULT_POLL)
                     except Empty:
                         return None
+
+                current_size = self.copy_progress_size()
+                if current_size != watched_size:
+                    # Still writing: give it another full window.
+                    watched_size = current_size
+                    deadline = time.monotonic() + self.RESULT_TIMEOUT
+
+                if time.monotonic() >= deadline:
+                    # Alive and making no progress: do not loop forever,
+                    # but do not claim the copy failed either.
+                    self.copy_wait_timed_out = True
+                    return None
+
+    def copy_progress_size(self) -> int:
+        """
+        Bytes of the destination currently on disk, or -1 when unknown.
+        """
+        target = getattr(self, "copy_destination", None)
+
+        if target is None:
+            return -1
+
+        try:
+            return target.stat().st_size
+        except OSError:
+            return -1
 
     def copy_file(
         self,
@@ -394,12 +446,26 @@ class MyCopyMove:
         copied, false otherwise.
         """
         self.q = Queue()
+        self.copy_destination = dst_info
         self.thread_copy = threading.Thread(
             target=self.copy_file_worker, args=(src_info, dst_info, self.q)
         )
         self.thread_copy.start()
 
         msg = self.wait_copy_result()
+
+        if msg is None and self.copy_wait_timed_out:
+            # The worker may still be writing this file: report the stall,
+            # but never delete what it is writing.
+            GLib.idle_add(
+                self.action.show_msg_alert,
+                self.parent,
+                _(
+                    "La copia dejó de responder. El archivo de destino no se "
+                    "borró porque la operación puede seguir en curso."
+                ),
+            )
+            return False
 
         if msg is None:
             GLib.idle_add(

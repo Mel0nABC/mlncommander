@@ -34,7 +34,7 @@ class Permissions(Gtk.Box):
         self.list_store = Gio.ListStore.new(PropertiesEnty)
         self.information = information
         # The summary is filled in when the information scan answers, so it
-        # starts empty and only the poller below writes it.
+        # starts empty and only `show_summary` writes it, in the main context.
         self.result_total_files = None
         # The poller only queues work here: every widget of the summary is
         # built in the main context, and nothing is delivered once closed.
@@ -116,7 +116,7 @@ class Permissions(Gtk.Box):
         This runs in a daemon thread that never touches a widget. The stop
         latch ends it at once when the window closes, so an early close
         cannot strand it, and the summary is handed to `show_summary`, which
-        builds every widget in the main context.
+        stores it and builds every widget in the main context.
         """
         while not self.stop_event.wait(self.POLL_INTERVAL):
             result = self.information.result_total_files
@@ -124,7 +124,6 @@ class Permissions(Gtk.Box):
             if not result:
                 continue
 
-            self.result_total_files = result
             self.dispatcher.post(self.show_summary, loading_box, result)
             return
 

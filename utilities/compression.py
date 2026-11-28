@@ -4,6 +4,7 @@
 from utilities.i18n import _
 from multiprocessing import Queue
 from pathlib import Path
+from queue import Empty
 import threading
 import shutil
 import subprocess
@@ -18,6 +19,12 @@ from gi.repository import Gtk, GLib  # noqa : E402
 
 
 class CompressionManager:
+
+    #: Seconds to wait for the password dialog before the extraction is
+    #: cancelled. The dialog is built through the main context, so a window
+    #: that closes without answering it would otherwise block the worker and
+    #: leave the caller waiting for a result that never comes.
+    PASSWORD_TIMEOUT = 300.0
 
     def __init__(self, compression_win: Gtk.Window = None):  # noqa : F821
 
@@ -43,7 +50,10 @@ class CompressionManager:
         Extract `file` into `dst_dir` and post exactly one result to `q`.
 
         Every exit path must answer the queue: the caller blocks on it and
-        an unanswered queue froze the whole window.
+        an unanswered queue froze the whole window. The password prompt is
+        part of that promise: when it does not answer within
+        `PASSWORD_TIMEOUT` seconds the extraction is reported as cancelled
+        instead of waiting forever.
         """
         try:
             result = self.uncompress_worker(file, dst_dir)
@@ -109,7 +119,17 @@ class CompressionManager:
         if "password" in check_pass.stderr:
             to_work = Queue()
             self.compression_win.get_archivo_password(to_work, file)
-            pass_response = to_work.get()
+
+            try:
+                pass_response = to_work.get(timeout=self.PASSWORD_TIMEOUT)
+            except Empty:
+                # The dialog never answered: same outcome as cancelling it,
+                # and `uncompress` still posts it to the caller.
+                return {
+                    "status": False,
+                    "msg": _("Cancelado en la solicitud de contraseña"),
+                }
+
             if pass_response["status"]:
                 password = pass_response["msg"]
             else:
