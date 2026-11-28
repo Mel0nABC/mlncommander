@@ -6,13 +6,23 @@ Checks for the properties scans that run off the GTK main thread.
 
 The properties view must never create or mutate a widget from a worker
 thread, and a scan must stop publishing once the window is closed.
+
+The module itself must import without a display: the display-gated cases may
+skip, but the headless ones and the early-close process probe must still run.
 """
 
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
 import threading
 import time
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import TYPE_CHECKING
 from unittest import mock
 
 import gi
@@ -30,13 +40,21 @@ from views.properties import (  # noqa: E402
     mlncommander_permissions as permissions_module,
 )
 from views.properties.mlncommander_information import (  # noqa: E402
+    Information,
     Main_thread_dispatcher,
     Path_row,
     Properties_scanner,
 )
-from views.properties.mlncommander_properties import (  # noqa: E402
-    Properties,
+from views.properties.mlncommander_permissions import (  # noqa: E402
+    Permissions,
 )
+
+if TYPE_CHECKING:
+    # Annotations only: importing that module builds a Tk root (through
+    # utilities/screen_info.py), which needs a display.
+    from views.properties.mlncommander_properties import (  # noqa: E402,F401
+        Properties,
+    )
 
 
 def _gtk_display_available() -> bool:
@@ -51,8 +69,31 @@ def _gtk_display_available() -> bool:
     return Gdk.Display.get_default() is not None
 
 
-GTK_DISPLAY_AVAILABLE = _gtk_display_available()
+def _tk_display_available() -> bool:
+    """
+    The properties view builds a Tk root when it is imported, so the widget
+    tests need the display Tk needs, not only a GDK one.
+    """
+    try:
+        import tkinter
+    except ImportError:
+        return False
+
+    try:
+        root = tkinter.Tk()
+    except tkinter.TclError:
+        return False
+
+    root.destroy()
+    return True
+
+
+GTK_DISPLAY_AVAILABLE = _gtk_display_available() and _tk_display_available()
 POLLER_THREAD_NAME = "waiting_to_create"
+#: Variables that make a child process reach a display.
+DISPLAY_ENVIRONMENT_KEYS = ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET")
+#: Root of the checkout, so a child process imports the same code.
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 
 def _drain_main_context(iterations: int = 200) -> None:
@@ -427,6 +468,28 @@ def label_texts(widget) -> list[str]:
     return texts
 
 
+def build_properties(win, path_list):
+    """
+    Open the properties window.
+
+    The window is imported here instead of at module level: its module builds
+    a Tk root (utilities/screen_info.py) when it is imported, so this test
+    module must not pull it in to stay importable without a display.
+    """
+    from views.properties.mlncommander_properties import Properties
+
+    return Properties(win, path_list)
+
+
+def summary_is_rendered(permissions) -> bool:
+    """
+    Is the permissions summary of the content already in the page?
+    """
+    return tr("Informaci\u00f3n del contenido") in label_texts(
+        permissions.main_center
+    )
+
+
 def pump_gui(predicate, timeout: float = 5.0) -> bool:
     """
     Iterate the real GLib main context until predicate() is true.
@@ -472,13 +535,11 @@ class PermissionsSummaryTest(unittest.TestCase):
 
     def open_properties(self) -> Properties:
         self.main_window = StubMainWindow(self.root)
-        self.properties = Properties(self.main_window, [self.root])
+        self.properties = build_properties(self.main_window, [self.root])
         return self.properties
 
     def summary_is_rendered(self, permissions) -> bool:
-        return tr("Informaci\u00f3n del contenido") in label_texts(
-            permissions.main_center
-        )
+        return summary_is_rendered(permissions)
 
     def test_summary_renders_in_the_main_context(self):
         recorder = ThreadRecordingGtk(permissions_module.Gtk)
@@ -583,3 +644,320 @@ class PermissionsSummaryTest(unittest.TestCase):
             # Nothing was rendered after the close.
             self.assertIsNone(permissions.result_total_files)
             self.assertFalse(permissions.dispatcher.alive)
+
+
+EARLY_CLOSE_DRIVER = '''
+"""Open the properties view on a large tree, close it early, report threads.
+
+The process has to end on its own: a stranded non-daemon thread would keep
+interpreter shutdown waiting forever, so a hang is a failure of this probe.
+"""
+import json
+import os
+import sys
+import threading
+import time
+from pathlib import Path
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+
+from gi.repository import GLib, Gtk  # noqa: E402
+
+from views.properties.mlncommander_information import (  # noqa: E402
+    Properties_scanner,
+)
+from views.properties.mlncommander_properties import Properties  # noqa: E402
+
+POLLER_THREAD_NAME = %r
+
+# The real scan runs, but it never answers: only the close can end the
+# poller, so the probe does not depend on how fast this machine scans.
+scan_started = threading.Event()
+hold_scan = threading.Event()
+real_scan_summary = Properties_scanner.scan_summary
+
+
+def scan_summary_and_hold(scanner, target):
+    scan_started.set()
+    result = real_scan_summary(scanner, target)
+    hold_scan.wait(30)
+    return result
+
+
+Properties_scanner.scan_summary = scan_summary_and_hold
+
+
+class StubExplorer:
+    def __init__(self, path):
+        self.actual_path = path
+
+    def load_new_path(self, path):
+        self.actual_path = path
+
+
+class StubMainWindow(Gtk.Window):
+    def __init__(self, path):
+        super().__init__()
+        self.explorer_1 = StubExplorer(path)
+        self.explorer_2 = StubExplorer(path)
+
+
+def leftover_threads():
+    pollers = []
+    non_daemon = []
+    for thread in threading.enumerate():
+        if thread is threading.main_thread():
+            continue
+        if POLLER_THREAD_NAME in thread.name:
+            pollers.append(thread.name)
+        if not thread.daemon:
+            non_daemon.append(thread.name)
+    return pollers, non_daemon
+
+
+root = Path(sys.argv[1])
+window = StubMainWindow(root)
+properties = Properties(window, [root])
+loop = GLib.MainLoop()
+
+
+def early_close():
+    properties.destroy()
+    loop.quit()
+    return GLib.SOURCE_REMOVE
+
+
+GLib.timeout_add(80, early_close)
+loop.run()
+
+# Bounded: wait for the poller to leave instead of sleeping a fixed time.
+deadline = time.monotonic() + 5.0
+pollers, non_daemon = leftover_threads()
+while (pollers or non_daemon) and time.monotonic() < deadline:
+    time.sleep(0.02)
+    pollers, non_daemon = leftover_threads()
+
+window.destroy()
+print(
+    json.dumps(
+        {
+            "scan_started": scan_started.is_set(),
+            "pollers": pollers,
+            "non_daemon": non_daemon,
+        }
+    ),
+    flush=True,
+)
+
+if pollers or non_daemon:
+    # Report the leftovers instead of hanging at interpreter shutdown.
+    os._exit(3)
+''' % (POLLER_THREAD_NAME,)
+
+
+class HeadlessImportTest(unittest.TestCase):
+    """
+    Without a display this module must still import, or the display-gated
+    early-close guard silently disappears from a headless run.
+    """
+
+    def test_module_imports_without_a_display(self):
+        environment = {
+            key: value
+            for key, value in os.environ.items()
+            if key not in DISPLAY_ENVIRONMENT_KEYS
+        }
+
+        completed = subprocess.run(
+            [sys.executable, "-c", "import test.test_properties_threads"],
+            cwd=str(PROJECT_ROOT),
+            env=environment,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+
+        self.assertEqual(
+            completed.returncode,
+            0,
+            "importing the module without a display failed:\n"
+            f"{completed.stderr}",
+        )
+
+
+@unittest.skipUnless(
+    GTK_DISPLAY_AVAILABLE, "needs a GTK display for the properties widgets"
+)
+class EarlyCloseProcessExitTest(unittest.TestCase):
+    """
+    Closing the window while the scan runs must not strand a non-daemon
+    thread: the process has to exit on its own afterwards.
+    """
+
+    DIRECTORIES = 25
+    FILES_PER_DIRECTORY = 300
+
+    def test_early_close_lets_the_process_exit(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for index in range(self.DIRECTORIES):
+                folder = root / f"folder_{index}"
+                folder.mkdir()
+                for number in range(self.FILES_PER_DIRECTORY):
+                    (folder / f"file_{number}").write_text("abc")
+
+            try:
+                completed = subprocess.run(
+                    [
+                        sys.executable,
+                        "-c",
+                        EARLY_CLOSE_DRIVER,
+                        str(root),
+                    ],
+                    cwd=str(PROJECT_ROOT),
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                )
+            except subprocess.TimeoutExpired:
+                self.fail(
+                    "the process did not exit after the window closed: "
+                    "a non-daemon thread is still alive"
+                )
+
+            self.assertEqual(
+                completed.returncode,
+                0,
+                "the properties process did not end cleanly:\n"
+                f"{completed.stdout}\n{completed.stderr}",
+            )
+
+            report = completed.stdout.strip().splitlines()
+            self.assertTrue(report, "the probe reported no thread state")
+            self.assertEqual(
+                json.loads(report[-1]),
+                {
+                    "scan_started": True,
+                    "pollers": [],
+                    "non_daemon": [],
+                },
+                "the window closed but threads were left behind",
+            )
+
+
+@unittest.skipUnless(
+    GTK_DISPLAY_AVAILABLE, "needs a GTK display for the properties widgets"
+)
+class PermissionsMainThreadGtkTest(unittest.TestCase):
+    """
+    The permissions page must reach Gtk only from the main context, from the
+    first widget to the summary the poller publishes.
+    """
+
+    def setUp(self):
+        self.tmp = TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        (self.root / "file").write_text("abc")
+        (self.root / "folder").mkdir()
+        self.main_window = None
+        self.properties = None
+
+    def tearDown(self):
+        if self.properties is not None:
+            self.properties.destroy()
+            self.properties = None
+        if self.main_window is not None:
+            self.main_window.destroy()
+            self.main_window = None
+        _drain_main_context()
+
+    def test_every_permissions_gtk_access_is_on_the_main_thread(self):
+        recorder = ThreadRecordingGtk(permissions_module.Gtk)
+
+        with mock.patch.object(permissions_module, "Gtk", recorder):
+            self.main_window = StubMainWindow(self.root)
+            self.properties = build_properties(self.main_window, [self.root])
+            permissions = permissions_page(self.properties)
+
+            rendered = pump_gui(lambda: summary_is_rendered(permissions))
+
+        self.assertTrue(rendered, "the permissions summary never arrived")
+        self.assertTrue(
+            recorder.threads, "the permissions page touched no Gtk at all"
+        )
+        self.assertEqual(
+            sorted(set(recorder.threads)),
+            [threading.get_ident()],
+            "the permissions page touched Gtk off the main thread",
+        )
+
+
+@unittest.skipUnless(
+    GTK_DISPLAY_AVAILABLE, "needs a GTK display for the properties widgets"
+)
+class StopListenerContractTest(unittest.TestCase):
+    """
+    The close latch notifies once, after the dispatcher is dead, and a page
+    built after the close starts stopped instead of polling forever.
+    """
+
+    def setUp(self):
+        self.tmp = TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        (self.root / "file").write_text("abc")
+        self.main_window = StubMainWindow(self.root)
+        self.information = None
+        self.addCleanup(self.close_window)
+
+    def close_window(self) -> None:
+        if self.information is not None:
+            self.information.stop()
+            self.information = None
+        self.main_window.destroy()
+        _drain_main_context()
+
+    def test_stop_latch_and_listener_ordering(self):
+        self.information = Information(self.main_window, [self.root])
+        information = self.information
+        notifications = []
+
+        def on_stop() -> None:
+            # A listener added from inside a notification runs at once only
+            # while the latch is set, which is the public close contract.
+            added_during_close = []
+            information.add_stop_listener(
+                lambda: added_during_close.append("notified")
+            )
+            notifications.append(
+                (information.dispatcher.alive, added_during_close)
+            )
+
+        information.add_stop_listener(on_stop)
+        information.stop()
+        information.stop()
+
+        # Notified once, after the dispatcher was invalidated, latch set.
+        self.assertEqual(notifications, [(False, ["notified"])])
+
+        after_close = []
+        information.add_stop_listener(lambda: after_close.append("notified"))
+        self.assertEqual(after_close, ["notified"])
+
+        # A page built after the close follows the latch and never polls.
+        permissions = Permissions(
+            self.main_window, [self.root], information
+        )
+        self.addCleanup(permissions.stop)
+
+        self.assertTrue(permissions.stop_event.is_set())
+        self.assertFalse(permissions.dispatcher.alive)
+        permissions.poller_thread.join(5)
+        self.assertFalse(
+            permissions.poller_thread.is_alive(),
+            "a permissions page built after the close started a poller",
+        )
+
