@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: MIT
 """
-Regression test for the sudo password read (S18, S19).
+Regression test for the sudo password read (S18, S19, S20).
 
 The pty rewrite keeps the pty open, so a wrong password makes sudo ask for
 it again and wait for input that never arrives. The read must be bounded,
@@ -11,6 +11,11 @@ its own messages, so the child is run with a fixed locale), command output
 that merely contains a phrase sudo also uses must never look like a
 rejection, the child must be terminated when the deadline expires, and
 every path must close every descriptor and reap the child.
+
+The fixed locale is for sudo itself: the command it runs must report its
+own errors in the user's language again (S20), which the vector does with a
+single `env` assignment that a hostile environment value can never turn
+into more than one argument.
 
 No real sudo is used: the child is a stub process that speaks the same
 password/re-prompt protocol on the pty it inherits.
@@ -149,10 +154,12 @@ class StubSpawn:
     def __init__(self, script):
         self.script = script
         self.commands = []
+        self.kwargs = []
         self.process = None
 
     def __call__(self, cmd, **kwargs):
         self.commands.append(list(cmd))
+        self.kwargs.append(kwargs)
         self.process = subprocess.Popen([sys.executable, "-c", self.script], **kwargs)
         return self.process
 
@@ -341,17 +348,142 @@ class BoundedSudoPasswordReadTest(unittest.TestCase):
     def test_the_password_never_reaches_the_argument_vector(self):
         stub = StubSpawn(SUCCESS_STUB)
 
-        self.run_sudo(stub, ("chmod", "u=rwx", "/tmp/a b; rm -rf /"))
+        with mock.patch.dict(os.environ, {"LC_ALL": "es_ES.UTF-8"}):
+            self.run_sudo(stub, ("chmod", "u=rwx", "/tmp/a b; rm -rf /"))
 
         self.assertEqual(len(stub.commands), 1)
         command = stub.commands[0]
         self.assertIsInstance(command, list)
-        self.assertEqual(command[:4], ["sudo", "-S", "-k", "--"])
+        # S6 stays intact: one argument vector, no shell. S20 only adds the
+        # user locale for the command, as a single `env` assignment.
         self.assertEqual(
-            command[4:], ["chmod", "u=rwx", "/tmp/a b; rm -rf /"]
+            command[:6],
+            ["sudo", "-S", "-k", "--", "env", "LC_ALL=es_ES.UTF-8"],
+        )
+        self.assertEqual(
+            command[6:], ["chmod", "u=rwx", "/tmp/a b; rm -rf /"]
         )
         for part in command:
             self.assertNotIn(PASSWORD, part)
+
+    def test_the_command_vector_carries_the_user_locale_once(self):
+        stub = StubSpawn(SUCCESS_STUB)
+        spanish = {
+            "LC_ALL": "es_ES.UTF-8",
+            "LC_MESSAGES": "es_ES.UTF-8",
+            "LANG": "es_ES.UTF-8",
+        }
+
+        with mock.patch.dict(os.environ, spanish):
+            result, _ = self.run_sudo(
+                stub, ("chmod", "u=rwx", "/tmp/x")
+            )
+
+        self.assertEqual(result, {"status": True, "msg": True})
+        command = stub.commands[0]
+        self.assertEqual(
+            command[:6],
+            ["sudo", "-S", "-k", "--", "env", "LC_ALL=es_ES.UTF-8"],
+        )
+        self.assertEqual(command[6:], ["chmod", "u=rwx", "/tmp/x"])
+        assignments = [
+            part for part in command if part.startswith("LC_ALL=")
+        ]
+        self.assertEqual(
+            len(assignments),
+            1,
+            "the locale assignment must appear exactly once",
+        )
+        self.assert_child_reaped(stub)
+
+    def test_sudo_itself_keeps_the_untranslated_locale(self):
+        stub = StubSpawn(SUCCESS_STUB)
+        spanish = {
+            "LC_ALL": "es_ES.UTF-8",
+            "LC_MESSAGES": "es_ES.UTF-8",
+            "LANG": "es_ES.UTF-8",
+        }
+
+        with mock.patch.dict(os.environ, spanish):
+            self.run_sudo(stub, ("chmod", "u=rwx", "/tmp/x"))
+
+        self.assertEqual(len(stub.kwargs), 1)
+        child_env = stub.kwargs[0]["env"]
+        for name in ("LC_ALL", "LANG", "LANGUAGE"):
+            self.assertEqual(
+                child_env.get(name),
+                "C",
+                "sudo itself must keep answering untranslated",
+            )
+
+    def test_a_hostile_locale_value_cannot_become_extra_arguments(self):
+        hostile = [
+            "es_ES.UTF-8; rm -rf /",
+            "es_ES.UTF-8 rm -rf /",
+            "es_ES.UTF-8\nrm -rf /",
+            "$(id)",
+            "`id`",
+            "LC_ALL=C es_ES.UTF-8",
+            "-i",
+            "x" * 200,
+        ]
+
+        for value in hostile:
+            with self.subTest(value=value):
+                stub = StubSpawn(SUCCESS_STUB)
+
+                with mock.patch.dict(os.environ, {"LC_ALL": value}):
+                    result, _ = self.run_sudo(
+                        stub, ("chmod", "u=rwx", "/tmp/x")
+                    )
+
+                self.assertEqual(result, {"status": True, "msg": True})
+                command = stub.commands[0]
+                # A value that is not one safe token falls back to a fixed
+                # locale, so the vector keeps exactly one assignment and
+                # one argument per part.
+                self.assertEqual(
+                    command[:6],
+                    ["sudo", "-S", "-k", "--", "env", "LC_ALL=C.UTF-8"],
+                )
+                self.assertEqual(
+                    command[6:], ["chmod", "u=rwx", "/tmp/x"]
+                )
+                self.assertEqual(
+                    len(command),
+                    6 + 3,
+                    "an environment value split into extra arguments",
+                )
+                self.assertNotIn("rm", command)
+                self.assert_child_reaped(stub)
+
+    def test_a_C_or_unset_locale_adds_no_assignment(self):
+        cases = {
+            "locale already C": {
+                "LC_ALL": "C",
+                "LC_MESSAGES": "C",
+                "LANG": "C",
+            },
+            "locale already POSIX": {"LC_ALL": "POSIX"},
+            "locale unset": {"LC_ALL": "", "LC_MESSAGES": "", "LANG": ""},
+        }
+
+        for label, environment in cases.items():
+            with self.subTest(label):
+                stub = StubSpawn(SUCCESS_STUB)
+
+                with mock.patch.dict(os.environ, environment):
+                    result, _ = self.run_sudo(
+                        stub, ("chmod", "u=rwx", "/tmp/x")
+                    )
+
+                self.assertEqual(result, {"status": True, "msg": True})
+                # No assignment, because sudo's own untranslated locale is
+                # already the caller's locale: nothing to restore.
+                self.assertEqual(
+                    stub.commands[0][4:],
+                    ["chmod", "u=rwx", "/tmp/x"],
+                )
 
     def test_a_failure_keeps_its_message_and_never_echoes_the_password(self):
         stub = StubSpawn(FAILURE_STUB)

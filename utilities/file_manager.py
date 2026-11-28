@@ -39,6 +39,20 @@ class File_manager:
     # untranslated message whatever locale the user runs the application in.
     SUDO_PROMPT = re.compile(r"\[sudo\] password for [^\n:]*: ")
     SUDO_CHILD_LOCALE = {"LC_ALL": "C", "LANG": "C", "LANGUAGE": "C"}
+    # The fixed locale above is for sudo itself. The command it runs must
+    # report its own errors in the user's language again (S20), so the locale
+    # is re-applied for that command only, as one `env` assignment inside the
+    # argument vector. A locale is one token of letters, digits and `.@_-`
+    # that starts with a letter or digit, so a value taken from the environment
+    # can never split into extra arguments nor look like an `env` option and
+    # never reaches a shell; anything else falls back to a fixed UTF-8 one.
+    LOCALE_ENV_VARS = ("LC_ALL", "LC_MESSAGES", "LANG")
+    LOCALE_TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9.@_-]{0,63}")
+    LOCALE_FALLBACK = "C.UTF-8"
+    # Locales that are already untranslated: sudo's forced locale is the
+    # caller's locale, so there is nothing to restore and no assignment is
+    # added to the vector.
+    LOCALE_UNTRANSLATED = ("C", "POSIX")
 
     def __init__(self):
         self.STOP_PROCESS = False
@@ -469,6 +483,10 @@ class File_manager:
         on that second prompt; every other wait is bounded by `SUDO_TIMEOUT`
         and the child is always reaped. Both pty descriptors are closed on
         every path, including a `spawn` that never starts.
+
+        sudo keeps the fixed untranslated locale so its re-prompt stays
+        recognisable, and the command itself gets the user's locale back
+        through `privileged_argv`.
         """
         import pty
 
@@ -480,7 +498,7 @@ class File_manager:
                 self.disable_password_echo(slave_fd)
                 process = spawn(
                     ["sudo", "-S", "-k", "--"]
-                    + [str(part) for part in argv],
+                    + self.privileged_argv(argv),
                     stdin=slave_fd,
                     stdout=slave_fd,
                     stderr=slave_fd,
@@ -538,12 +556,68 @@ class File_manager:
         detection would need a table of them. Instead the child runs with an
         untranslated locale (`LC_ALL` outranks every other locale variable)
         and sudo's prompt is the same English line everywhere. The password
-        is never part of this environment.
+        is never part of this environment, and the command gets the user's
+        locale back through the argument vector, not through this mapping.
         """
         env = dict(os.environ)
         env.update(self.SUDO_CHILD_LOCALE)
 
         return env
+
+    def requested_locale(self) -> str | None:
+        """
+        The locale the user runs the application in, or None when unset.
+
+        `LC_ALL` outranks `LC_MESSAGES`, which outranks `LANG`, exactly as
+        the C library resolves them. An empty value counts as unset.
+        """
+        for name in self.LOCALE_ENV_VARS:
+            value = os.environ.get(name)
+            if value:
+                return value
+
+        return None
+
+    def command_locale(self) -> str | None:
+        """
+        The locale to restore for the privileged command, or None.
+
+        A value is only used when it is a single safe token: anything else
+        (shell syntax, whitespace, an option-looking value, an over-long
+        value) falls back to a fixed locale instead of being passed on. An
+        already untranslated locale is left alone, because sudo's forced
+        locale already is the caller's locale.
+        """
+        requested = self.requested_locale()
+
+        if requested is None:
+            return None
+
+        if not self.LOCALE_TOKEN.fullmatch(requested):
+            return self.LOCALE_FALLBACK
+
+        if requested in self.LOCALE_UNTRANSLATED:
+            return None
+
+        return requested
+
+    def privileged_argv(self, argv: list[str]) -> list[str]:
+        """
+        The command vector to run after `sudo -S -k --`, with its locale.
+
+        sudo keeps the untranslated locale, so the command is started through
+        `env` with one validated `LC_ALL` assignment. The assignment is built
+        here as a single argument: no shell is involved, user data is never
+        interpolated, and an unsafe environment value becomes the fallback
+        locale instead of extra arguments. The password is not part of it.
+        """
+        command = [str(part) for part in argv]
+        locale = self.command_locale()
+
+        if locale is None:
+            return command
+
+        return ["env", f"LC_ALL={locale}"] + command
 
     def disable_password_echo(self, slave_fd: int) -> None:
         """
