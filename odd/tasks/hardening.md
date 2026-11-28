@@ -148,7 +148,7 @@ S28. User report after T18: "para que aparezcan los metadatos, tienes que bajar 
 | T16 | Keep the user locale for privileged command output while sudo stays untranslated | S9, S20 | scoped worker | `7cde1b5` |
 | T17 | Make network copies fast: large buffer, throttled progress, one refresh | S9, S21-S23 | scoped worker | `36c0d25` |
 | T18 | Progressive listing: names first, metadata enriched in the background | S9, S24-S26 | scoped worker | `82c1173` |
-| T19 | Fix the T18 regressions: name order and metadata that only appears on scroll | S9, S27-S28 | scoped worker | pending |
+| T19 | Fix the T18 regressions: name order and metadata that only appears on scroll | S9, S27-S28 | scoped worker | `03def91` |
 
 ### Delivery shape
 
@@ -530,3 +530,27 @@ is a mount change the user applies with root: `cache=strict,actimeo=30`.
   rule is pinned by a test instead. Worth its own task.
 - Evidence: `pytest -o addopts="" -q` -> 107 passed, 23 subtests; headless
   `unittest discover -s test` -> Ran 106, OK (skipped=6).
+
+### T19 evidence (2026-11-28)
+
+- S28 fixed: `size`, `date_created_str` and `permissions` are GObject properties again and the cell
+  binds them with SYNC_CREATE; the icon follows a `type-changed` signal; unbind releases every
+  binding of a recycled cell; the batch no longer re-splices. Real window: 204 stale labels out of
+  205 visible cells -> 0, with no scrolling. RED reproduced through the real bind: the label was
+  empty before and after enrichment while the row already had its size.
+- S27 partly: the store order was NOT reproducible as wrong in a fresh window. The reproducible
+  defect was that phase one and the column sorters used different comparators, one of them not
+  antisymmetric (file against directory returned 0), case-sensitive, with no tie-break. Both now
+  share one documented order: back row, directories, files, by lower-case name with a case tie-break.
+  GTK 4.24 caches ColumnView sorter keys, so enrichment never re-sorts on its own; the sorted
+  column's sorter is replaced once when enrichment finishes, and only for a non-name column
+  (~81 ms once on 5160 rows).
+- Measured on /usr/bin, real window, medians of 5 runs (82c1173 -> this change): phase one
+  53.8 -> 58.7 ms; `set_model` 94.9 -> 118.6 ms (bind work moved inline, 8.7 -> 46.3 ms, and labels
+  now actually update); folder-icon lookups 19.2 -> 1.2 ms; longest main-loop block 226.4 -> 124.2 ms.
+  `load_data` total 120.5 -> 142.4 ms: more honest work in the same place, with a shorter worst block.
+- Evidence: `DISPLAY=:0 pytest -o addopts="" -q` -> 125 passed, 23 subtests; headless
+  `unittest discover -s test` -> Ran 124, OK (skipped=10); display run -> 124 OK, 0 skipped.
+- Still open: a probe window stayed visible up to ~90 s before the close directive (now every probe
+  destroys its window in a finally under a timeout); the pre-existing search abort on a huge
+  directory; and the completion re-sort block of ~81 ms.
