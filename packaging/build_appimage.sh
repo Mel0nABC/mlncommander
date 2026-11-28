@@ -56,6 +56,9 @@
 #   --keep-work         Keep the temporary work directory for debugging.
 #   --venv DIR          Virtualenv to bundle (default: <repo>/venv).
 #   --output-dir DIR    Where to write the AppImage (default: packaging/out).
+#   --clean             Remove the AppImage files already in the output directory
+#                       before building, so repeated builds leave one artifact.
+#                       Only files matching mlnCommander_v*.AppImage are removed.
 #   --typelib-dir DIR   Override the GObject-introspection typelib directory
 #                       used by --bundle-gtk (auto-detected by default).
 #   -h, --help          Show this help.
@@ -72,6 +75,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 BUNDLE_GTK=0
 SKIP_SMOKE=0
 KEEP_WORK=0
+CLEAN_ARTIFACTS=0
 VENV="$REPO_ROOT/venv"
 OUT_DIR="$REPO_ROOT/packaging/out"
 TYPELIB_DIR=""
@@ -119,6 +123,10 @@ while [ "$#" -gt 0 ]; do
         ;;
     --skip-smoke)
         SKIP_SMOKE=1
+        shift
+        ;;
+    --clean)
+        CLEAN_ARTIFACTS=1
         shift
         ;;
     --keep-work)
@@ -208,6 +216,21 @@ ARCH="$(uname -m)"
 mkdir -p "$OUT_DIR" || die "cannot create output directory: $OUT_DIR"
 OUT_DIR="$(cd "$OUT_DIR" && pwd)"
 OUTPUT="$OUT_DIR/mlnCommander_v${VERSION}.AppImage"
+
+if [ "$CLEAN_ARTIFACTS" -eq 1 ]; then
+    shopt -s nullglob
+    stale=("$OUT_DIR"/mlnCommander_v*.AppImage)
+    shopt -u nullglob
+
+    if [ "${#stale[@]}" -gt 0 ]; then
+        for old in "${stale[@]}"; do
+            rm -f -- "$old" || die "cannot remove $old"
+            info "removed old artifact: $(basename -- "$old")"
+        done
+    else
+        info "--clean: no previous AppImage in $OUT_DIR"
+    fi
+fi
 
 # ---------------------------------------------------------------------------
 # Work directory. Created outside the repository and removed on exit.

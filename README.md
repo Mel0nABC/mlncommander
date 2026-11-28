@@ -46,7 +46,9 @@ commit after that tag produces `mlnCommander_v1.05-1-g6eaddc0.AppImage`. Use
 `--output-dir DIR` to write it somewhere else.
 
 The build needs the virtualenv from the Installation section (`venv/bin/python`
-with PyGObject from the distribution) and `appimagetool` in `PATH`. It downloads
+with PyGObject from the distribution) and `appimagetool` in `PATH`. Add `--clean`
+to remove the `mlnCommander_v*.AppImage` files already in the output directory
+before building, so repeated builds leave one artifact. It downloads
 nothing, uses no root, assembles the AppDir in a temporary directory that it
 removes on exit, and refuses to start if `appimagetool` is missing.
 
