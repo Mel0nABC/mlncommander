@@ -65,7 +65,7 @@ S12. Found by independent verification of T10: the test suite must stay importab
 | T7 | Test suite: pure helpers plus regression tests | S9 | inline | `test: add regression suite` |
 | T8 | Project hygiene: tracked pyproject, pinned deps, dev requirements | S9 | inline | `f81cb2a` |
 | T9 | Move properties scans off GTK main thread without worker GTK access | S9, S10 | scoped worker | `32be48a` |
-| T10 | Stop the permissions poller on early close without stranding a non-daemon thread | S9, S11, S12 | scoped worker | `c28d658`, reopened |
+| T10 | Stop the permissions poller on early close without stranding a non-daemon thread | S9, S11, S12 | scoped worker | `c28d658`, `9065656` |
 
 ### Delivery shape
 
@@ -236,3 +236,14 @@ level, which pulls `utilities/screen_info.py`, whose class body calls `tk.Tk()`.
 the early-close guard does not exist headless at all. Blocker to fix: keep the
 module importable without a display, import the window where it is used, and pin
 the headless contract plus the process-exit contract with durable tests.
+
+### T10 reopen closed (S12, 2026-11-28)
+
+- Fix: the test module imports `Properties` lazily inside `build_properties()`,
+  so importing it no longer reaches the Tk-based `screen_info`; the display gate
+  requires both a GDK display and a working Tk root.
+- New durable tests: headless import, process exit after an early close, GTK
+  access on the main thread for the permissions page, stop-listener ordering.
+- Headless `env -u DISPLAY -u WAYLAND_DISPLAY unittest discover -s test` ->
+  Ran 39, OK (skipped=5). With `DISPLAY=:0`: `pytest -o addopts="" -q` ->
+  40 passed, 12 subtests.
