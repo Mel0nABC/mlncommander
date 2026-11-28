@@ -92,6 +92,19 @@ S20. User decision after T15: a privileged command must still report its own err
      locale the wrong-password detection depends on. The password must still never
      appear in argv, shell text or failure output, and no shell may be involved.
 
+S21. User report: "cuando hago f5 para copiar un archivo, se me hace muy lento" and "el
+     problema es cuando copio por red". Measured on the CIFS share: `shutil.copy`
+     with its 256 KiB buffer reaches 270 MB/s, the same copy with a 4 MiB buffer
+     reaches 751 MB/s. A file copy must not be limited by the buffer size.
+
+S22. While copying, the transfer loop re-listed both directories in a tight loop with
+     no pause: 206 ms per iteration for a 200-entry directory, so about a second per
+     iteration per 1000 entries, on a mount with `actimeo=0`. Progress must be
+     collected without continuous full listings and without blocking the main thread.
+
+S23. A single copy must not refresh each panel more than once, and must not refresh
+     one of them synchronously on the main thread at close.
+
 ## Tasks
 
 | ID | Task | Specs | Route | Commit |
@@ -112,6 +125,7 @@ S20. User decision after T15: a privileged command must still report its own err
 | T14 | Bounded sudo password read with a real wrong-password outcome | S9, S18 | scoped worker | `3611d1e` |
 | T15 | Catch a re-prompt in any locale without killing a running command | S9, S19 | scoped worker | `7a00656` |
 | T16 | Keep the user locale for privileged command output while sudo stays untranslated | S9, S20 | scoped worker | `7cde1b5` |
+| T17 | Make network copies fast: large buffer, throttled progress, one refresh | S9, S21-S23 | scoped worker | pending |
 
 ### Delivery shape
 
