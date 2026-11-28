@@ -125,7 +125,7 @@ S23. A single copy must not refresh each panel more than once, and must not refr
 | T14 | Bounded sudo password read with a real wrong-password outcome | S9, S18 | scoped worker | `3611d1e` |
 | T15 | Catch a re-prompt in any locale without killing a running command | S9, S19 | scoped worker | `7a00656` |
 | T16 | Keep the user locale for privileged command output while sudo stays untranslated | S9, S20 | scoped worker | `7cde1b5` |
-| T17 | Make network copies fast: large buffer, throttled progress, one refresh | S9, S21-S23 | scoped worker | pending |
+| T17 | Make network copies fast: large buffer, throttled progress, one refresh | S9, S21-S23 | scoped worker | `36c0d25` |
 
 ### Delivery shape
 
@@ -425,3 +425,26 @@ Read-only attribution against base b3534e6. All three are candidate-caused:
   delivery was verified with the real `env` binary.
 - Evidence: `pytest -o addopts="" -q` -> 75 passed, 23 subtests; headless
   `unittest discover -s test` -> Ran 74, OK (skipped=6).
+
+### T17 evidence (2026-11-28)
+
+- Measured on the real CIFS mount before the change: `shutil.copy` (sendfile)
+  276-284 MB/s; buffered loop 716-737 MB/s at 256 KiB and 776-806 MB/s at 4 MiB.
+  Block curve on the mount: 0.25/1/4/8/16 MiB -> 710/745/776/767/759 MB/s, so the
+  size plateaus at 1-4 MiB and the real factor is avoiding sendfile on this mount.
+  Locally sendfile stays about 11% faster (4432 vs 3948 MB/s), accepted.
+- After the change, 64 MiB to the share with 7 interleaved runs: best 275 MB/s
+  before, 760 MB/s after (2.6-2.9x), copies byte-identical.
+- Progress no longer re-lists both directories in a tight loop (RED showed 447542
+  listings in 2 s and closing blocked 20 s inside a listing). Updates are paced at
+  0.5 s from the destination size, the lost-mount listing runs at most every 5 s
+  and never while a file is being written, and the close path does not join.
+- Each panel refreshes at most once per copy, always through the main loop; the
+  transfer window no longer lists the destination on close (RED: 2 refreshes).
+- No filesystem detection was added: measured cost of skipping it is about 11% on
+  local disks, and the block size beyond 1 MiB brings nothing.
+- Behaviour changes accepted: the destination panel is not reloaded if the user
+  navigates it away mid-copy, and a dead mount during one huge file surfaces as
+  the worker error instead of the network-loss dialog.
+- Evidence: `pytest -o addopts="" -q` -> 83 passed, 23 subtests; headless
+  `unittest discover -s test` -> Ran 82, OK (skipped=6).
