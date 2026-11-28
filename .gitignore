@@ -71,6 +71,9 @@ Thumbs.db
 *.deb
 *.rpm
 
+# Salida del empaquetado (packaging/build_appimage.sh)
+packaging/out/
+
 # Archivos de lock o dependencias (si los generas)
 Pipfile.lock
 
