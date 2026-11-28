@@ -2,15 +2,19 @@
 #
 # SPDX-License-Identifier: MIT
 """
-Checks for the progressive listing of the explorer (S24-S26).
+Checks for the progressive listing of the explorer (S24-S28).
 
 Entering a directory with thousands of entries must paint its rows from a
-names-only pass that never stats an entry, and the metadata must arrive in
-bounded batches published from a worker thread. Nothing here needs a display:
-the listing is plain filesystem and GObject code, and the tests hand the
-worker a recorder instead of the GTK dispatcher.
+names-only pass that never stats an entry, in the order the blocking listing
+used (directories first, then files, both by name), and the metadata must
+arrive in bounded batches published from a worker thread and show up in the
+cells that are already bound. The listing, the order and the row
+notifications need no display; the cell rebinding is also checked through a
+real `Gtk.ColumnView` when a display is available, and those cases skip
+otherwise.
 """
 
+import functools
 import os
 import stat
 import threading
@@ -25,10 +29,70 @@ import gi
 
 gi.require_version("Gtk", "4.0")
 
-from gi.repository import Gio  # noqa: E402
+from gi.repository import Gio, GObject  # noqa: E402
 
-from entity.file_or_directory_info import File_or_directory_info  # noqa: E402
+from entity.file_or_directory_info import (  # noqa: E402
+    File_or_directory_info,
+    compare_rows,
+    name_sort_key,
+    read_entry_metadata,
+)
 from utilities.file_manager import File_manager, Progressive_listing  # noqa
+
+DISPLAY_AVAILABLE = bool(
+    os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
+)
+
+
+def explorer_module():
+    """Import the explorer lazily, so the headless suite stays importable."""
+    import views.mlncommander_explorer as module
+
+    return module
+
+
+def pump_main_context(milliseconds: int = 200) -> None:
+    """Run the default main context for a bounded time."""
+    from gi.repository import GLib
+
+    context = GLib.MainContext.default()
+    deadline = GLib.get_monotonic_time() + milliseconds * 1000
+    while GLib.get_monotonic_time() < deadline:
+        while context.iteration(False):
+            pass
+        time.sleep(0.002)
+
+
+def pump_until(predicate, milliseconds: int = 4000) -> bool:
+    """Run the main context until `predicate` holds, or the time is out."""
+    from gi.repository import GLib
+
+    context = GLib.MainContext.default()
+    deadline = GLib.get_monotonic_time() + milliseconds * 1000
+    while GLib.get_monotonic_time() < deadline:
+        if predicate():
+            return True
+        while context.iteration(False):
+            pass
+        time.sleep(0.002)
+    return bool(predicate())
+
+
+def enriched_metadata(row, **overrides) -> dict:
+    """A complete metadata dictionary for an already listed row."""
+    metadata = {
+        "is_directory": row.type == "DIR",
+        "is_sys_link": False,
+        "is_compressed": False,
+        "type": "DIR" if row.type == "DIR" else "FILE",
+        "size": "DIR" if row.type == "DIR" else "1.00KB",
+        "size_number": 0 if row.type == "DIR" else 1024,
+        "date_created_str": "01/01/2024 00:00",
+        "date_created_float": 1704067200.0,
+        "permissions": "rw-r--r--",
+    }
+    metadata.update(overrides)
+    return metadata
 
 
 def _stat_result(mode: int, size: int, ctime: float) -> os.stat_result:
@@ -193,6 +257,52 @@ class Progressive_listing_tests(unittest.TestCase):
         self.assertEqual(
             names, ["..", "bravo", "delta", "Alpha.txt", "Zulu.txt"]
         )
+
+    def test_first_phase_order_is_the_documented_one(self):
+        # S27: the same order the blocking listing showed, and now
+        # deterministic for names that only differ in case.
+        entries = [
+            FakeDirEntry("mpicc"),
+            FakeDirEntry("Zulu.txt"),
+            FakeDirEntry("delta", directory=True),
+            FakeDirEntry("Alpha.txt"),
+            FakeDirEntry("mpiCC"),
+            FakeDirEntry("bravo", directory=True),
+            FakeDirEntry("alpha.txt"),
+            FakeDirEntry("ALPHA.txt"),
+            FakeDirEntry("xdir", directory=True, symlink=True),
+        ]
+        _listing, store, _calls = self.build(entries)
+        names = [store[i].name for i in range(store.get_n_items())]
+
+        self.assertEqual(
+            names,
+            [
+                "..",
+                "bravo",
+                "delta",
+                "ALPHA.txt",
+                "Alpha.txt",
+                "alpha.txt",
+                "mpiCC",
+                "mpicc",
+                "xdir",
+                "Zulu.txt",
+            ],
+        )
+
+        documented = sorted(
+            [("..", "BACK")]
+            + [
+                (
+                    entry.name,
+                    "DIR" if entry.is_dir(follow_symlinks=False) else "FILE",
+                )
+                for entry in entries
+            ],
+            key=lambda row: name_sort_key(*row),
+        )
+        self.assertEqual(names, [name for name, _type in documented])
 
     def test_first_phase_reports_an_unreadable_directory(self):
         listing = Progressive_listing(Path("/fake/listing"), lambda *a: None)
@@ -392,6 +502,46 @@ class Progressive_listing_tests(unittest.TestCase):
         self.assertEqual(len(published_rows & old_rows), 0)
         self.assertEqual(len(published_rows), 6)
 
+    def test_the_listing_reports_its_end_once(self):
+        entries = [FakeDirEntry(f"file{index:02d}.txt") for index in range(5)]
+        finished = []
+        listing = Progressive_listing(
+            Path("/fake/listing"),
+            lambda batch: None,
+            lambda: finished.append(True),
+        )
+        with mock.patch.object(os, "scandir", FakeScandir(entries)):
+            listing.build()
+        self.start_and_wait(listing)
+
+        self.assertEqual(
+            finished, [True], "the view never learned the listing was done"
+        )
+
+    def test_a_cancelled_listing_never_reports_its_end(self):
+        entries = [
+            FakeDirEntry(f"file{index:03d}.txt", stat_delay=0.001)
+            for index in range(400)
+        ]
+        finished = []
+        published = threading.Event()
+        listing = Progressive_listing(
+            Path("/fake/listing"),
+            lambda batch: published.set(),
+            lambda: finished.append(True),
+        )
+        with mock.patch.object(os, "scandir", FakeScandir(entries)):
+            listing.build()
+        listing.start()
+        self.assertTrue(published.wait(5.0))
+
+        listing.cancel()
+        listing.thread.join(2.0)
+
+        self.assertEqual(
+            finished, [], "a cancelled listing reported a finished enrichment"
+        )
+
     # Search mode keeps filtering while the metadata arrives (S26)
 
     def test_search_filters_while_the_metadata_is_pending(self):
@@ -541,6 +691,665 @@ class Progressive_listing_tests(unittest.TestCase):
                     enriched_row.date_created_float,
                     eager_row.date_created_float,
                 )
+
+
+class Row_notification_tests(unittest.TestCase):
+    """S28: a row tells its bound cells when an enriched value changes."""
+
+    def row(self):
+        row = File_or_directory_info(
+            path="/fake/listing/t19.txt", names_only=True
+        )
+        row.type = "FILE"
+        return row
+
+    def test_a_row_exposes_the_values_its_cells_display(self):
+        row = self.row()
+        row.apply_metadata(enriched_metadata(row, size="42 bytes"))
+
+        # `bind_property` can only bind a GObject property, so the values a
+        # text cell shows have to be readable through one.
+        self.assertEqual(row.get_property("size"), "42 bytes")
+        self.assertEqual(
+            row.get_property("date_created_str"), "01/01/2024 00:00"
+        )
+        self.assertEqual(row.get_property("permissions"), "rw-r--r--")
+        # The type is a plain attribute, because phase one writes it for
+        # every row and a property write there would slow down a big
+        # directory; the icon cell follows the `type-changed` signal instead.
+        self.assertEqual(row.type, "FILE")
+        self.assertTrue(row.find_property("type") is None)
+        self.assertTrue(GObject.signal_lookup("type-changed", type(row)))
+        # The name never changes after phase one, so it stays a plain
+        # attribute too: no cell has to follow it.
+        self.assertEqual(row.name, "t19.txt")
+
+    def test_applying_metadata_notifies_the_fields_it_changes(self):
+        row = self.row()
+        notified = []
+        for field in ("size", "date_created_str", "permissions"):
+            # GObject property names are canonical, so `date_created_str` is
+            # registered (and notified) as `date-created-str`; reading and
+            # binding accept the underscored name, a signal detail does not.
+            row.connect(
+                f"notify::{field.replace('_', '-')}",
+                lambda obj, pspec: notified.append(
+                    pspec.name.replace("-", "_")
+                ),
+            )
+        row.connect("type-changed", lambda obj: notified.append("type"))
+
+        row.apply_metadata(
+            enriched_metadata(row, type="DIR", is_directory=True)
+        )
+
+        self.assertEqual(
+            sorted(notified),
+            ["date_created_str", "permissions", "size", "type"],
+            "a bound cell would keep the phase-one value",
+        )
+
+    def test_applying_the_same_values_again_notifies_nothing(self):
+        row = self.row()
+        metadata = enriched_metadata(row)
+        row.apply_metadata(metadata)
+
+        notified = []
+        for field in ("size", "date_created_str", "permissions"):
+            row.connect(
+                f"notify::{field.replace('_', '-')}",
+                lambda obj, pspec: notified.append(pspec.name),
+            )
+        row.connect("type-changed", lambda obj: notified.append("type"))
+        row.apply_metadata(metadata)
+
+        self.assertEqual(
+            notified, [], "an unchanged value re-notified its bound cell"
+        )
+
+
+class _Splice_recorder:
+    """A store proxy that records any attempt to re-splice its rows."""
+
+    def __init__(self, store):
+        self.store = store
+        self.splices = 0
+
+    def get_n_items(self):
+        return self.store.get_n_items()
+
+    def __getitem__(self, index):
+        return self.store[index]
+
+    def splice(self, *args, **kwargs):
+        self.splices += 1
+
+
+class _Fake_sorter:
+    def __init__(self, primary=None, count=0, order=None):
+        self.primary = primary
+        self.count = count
+        self.order = order
+
+    def get_n_sort_columns(self):
+        return self.count
+
+    def get_primary_sort_column(self):
+        return self.primary
+
+    def get_primary_sort_order(self):
+        return self.order
+
+
+class _Fake_sort_model:
+    def __init__(self, sorter):
+        self.sorter = sorter
+
+    def get_sorter(self):
+        return self.sorter
+
+
+class _Fake_column:
+    def __init__(self, attribute):
+        self.attribute = attribute
+        self.sorters = []
+
+    def set_sorter(self, sorter):
+        self.sorters.append(sorter)
+
+
+def batch_host(sort_model=None):
+    """The explorer's batch entry points, without the window around them."""
+    explorer = explorer_module().Explorer
+
+    class Batch_host:
+        apply_metadata_batch = explorer.apply_metadata_batch
+        on_enrichment_finished = explorer.on_enrichment_finished
+
+    host = Batch_host()
+    host.sort_model = sort_model
+    return host
+
+
+def sort_host(sorter, sort_columns=None):
+    """The explorer's re-sort entry points, without the window around them."""
+    explorer = explorer_module().Explorer
+
+    class Sort_host:
+        resort_after_enrichment = explorer.resort_after_enrichment
+        on_enrichment_finished = explorer.on_enrichment_finished
+        sort_attribute = explorer.sort_attribute
+
+        def __init__(self):
+            self.sort_model = _Fake_sort_model(sorter)
+            self.sort_columns = list(sort_columns or [])
+            self.reapplied = []
+
+        def sort_by_column(self, column, order):
+            self.reapplied.append((column, order))
+
+    return Sort_host()
+
+
+class Metadata_batch_tests(unittest.TestCase):
+    """S28: a batch reaches the rows in place, never through a re-splice."""
+
+    def rows_and_store(self, count=3):
+        store = Gio.ListStore.new(File_or_directory_info)
+        rows = []
+        for index in range(count):
+            row = File_or_directory_info(
+                path=f"/fake/listing/file{index}.txt", names_only=True
+            )
+            row.type = "FILE"
+            store.append(row)
+            rows.append(row)
+        return rows, store
+
+    def test_a_batch_updates_the_rows_without_re_splicing_the_store(self):
+        rows, store = self.rows_and_store()
+        host = batch_host()
+        host.store = _Splice_recorder(store)
+
+        host.apply_metadata_batch(
+            [(row, enriched_metadata(row)) for row in rows]
+        )
+
+        self.assertEqual(
+            host.store.splices,
+            0,
+            "the batch replaced the whole store instead of notifying cells",
+        )
+        self.assertTrue(
+            all(store[index] is row for index, row in enumerate(rows)),
+            "the rows of the store are no longer the rows that were enriched",
+        )
+        for row in rows:
+            self.assertEqual(row.size, "1.00KB")
+            self.assertEqual(row.permissions, "rw-r--r--")
+
+
+class Resort_after_enrichment_tests(unittest.TestCase):
+    """S28: an active sort is settled once, and only when it needs it."""
+
+    def test_an_unsorted_view_is_never_re_sorted(self):
+        size_column = _Fake_column("size_number")
+        host = sort_host(_Fake_sorter(), [(size_column, "size_number")])
+
+        host.on_enrichment_finished()
+
+        self.assertEqual(host.reapplied, [])
+        self.assertEqual(size_column.sorters, [])
+
+    def test_a_name_sort_is_not_re_sorted(self):
+        # A name never changes, so its sorted order is already right.
+        name_column = _Fake_column("name")
+        host = sort_host(
+            _Fake_sorter(primary=name_column, count=1),
+            [(name_column, "name")],
+        )
+        host.name_column = name_column
+
+        host.on_enrichment_finished()
+
+        self.assertEqual(host.reapplied, [])
+        self.assertEqual(name_column.sorters, [])
+
+    def test_a_value_sort_is_re_applied_with_a_fresh_sorter(self):
+        size_column = _Fake_column("size_number")
+        host = sort_host(
+            _Fake_sorter(primary=size_column, count=1, order="ascending"),
+            [(size_column, "size_number")],
+        )
+
+        host.on_enrichment_finished()
+
+        self.assertEqual(
+            host.reapplied,
+            [(size_column, "ascending")],
+            "the enriched sizes never reached the sort",
+        )
+        self.assertEqual(
+            len(size_column.sorters),
+            1,
+            "the stale sort keys of the column were reused",
+        )
+
+
+class Column_sorter_tests(unittest.TestCase):
+    """S27: the column sorters agree with the phase-one order."""
+
+    def rows(self):
+        entries = [
+            FakeDirEntry("mpicc"),
+            FakeDirEntry("Zulu.txt"),
+            FakeDirEntry("delta", directory=True),
+            FakeDirEntry("Alpha.txt"),
+            FakeDirEntry("mpiCC"),
+            FakeDirEntry("bravo", directory=True),
+        ]
+        listing = Progressive_listing(Path("/fake/listing"), lambda *a: None)
+        with mock.patch.object(os, "scandir", FakeScandir(entries)):
+            store = listing.build()
+        return [store[index] for index in range(store.get_n_items())]
+
+    def sorted_by(self, rows, attribute):
+        return sorted(
+            rows,
+            key=functools.cmp_to_key(
+                lambda a, b: compare_rows(a, b, attribute)
+            ),
+        )
+
+    def test_sorting_by_name_is_the_documented_order(self):
+        rows = self.rows()
+        documented = [row.name for row in rows]
+
+        self.assertEqual(
+            [row.name for row in self.sorted_by(rows, "name")], documented
+        )
+
+        # Enriched values must not move a name sort away from that order.
+        for row in rows:
+            if row.type == "BACK":
+                continue
+            row.apply_metadata(enriched_metadata(row))
+        self.assertEqual(
+            [row.name for row in self.sorted_by(rows, "name")], documented
+        )
+
+    def test_every_sortable_column_keeps_directories_first(self):
+        rows = self.rows()
+        for row in rows:
+            if row.type == "BACK":
+                continue
+            row.apply_metadata(
+                enriched_metadata(row, size_number=len(row.name))
+            )
+
+        for attribute in ("size_number", "date_created_float", "permissions"):
+            ordered = self.sorted_by(rows, attribute)
+            self.assertEqual(ordered[0].name, "..")
+            groups = [
+                1 if row.type == "DIR" else 2
+                for row in ordered[1:]
+            ]
+            self.assertEqual(
+                groups,
+                sorted(groups),
+                f"{attribute} put a file before a directory",
+            )
+
+    def test_the_sorter_is_consistent_in_both_directions(self):
+        rows = self.rows()
+        for attribute in (
+            "name",
+            "size_number",
+            "date_created_float",
+            "permissions",
+        ):
+            for first in rows:
+                for second in rows:
+                    self.assertEqual(
+                        compare_rows(first, second, attribute),
+                        -compare_rows(second, first, attribute),
+                        f"{attribute} is not antisymmetric for "
+                        f"{first.name}/{second.name}",
+                    )
+            for row in rows:
+                self.assertEqual(compare_rows(row, row, attribute), 0)
+
+
+class _Fake_icon_manager:
+    """Records the icon each cell asks for, without a window."""
+
+    def __init__(self):
+        self.calls = []
+
+    def get_folder_icon(self, path):
+        self.calls.append(("folder", str(path)))
+        return None
+
+    def get_icon_for_file(self, path):
+        self.calls.append(("file", str(path)))
+        return None
+
+    def get_back_icon(self):
+        self.calls.append(("back", ""))
+        return None
+
+
+def cell_host_class():
+    """The explorer methods one cell needs, without the window around them."""
+    explorer = explorer_module().Explorer
+
+    class Cell_host:
+        setup = explorer.setup
+        bind = explorer.bind
+        unbind = explorer.unbind
+        release_cell = explorer.release_cell
+        set_type_icon = explorer.set_type_icon
+        on_row_type_changed = explorer.on_row_type_changed
+        activate_gesture_click_label = explorer.activate_gesture_click_label
+        activate_gesture_click_label_right_click = (
+            explorer.activate_gesture_click_label_right_click
+        )
+        set_focus_pressed = explorer.set_focus_pressed
+        select_gesture_right_click = explorer.select_gesture_right_click
+
+        def __init__(self):
+            self.label_gesture_list = {}
+            self.row_gesture_right_list = {}
+            self.icon_manager = _Fake_icon_manager()
+            self.bound_cells = []
+
+        def record_bind(self, factory, cell, property_name):
+            self.bind(factory, cell, property_name)
+            self.bound_cells.append((property_name, cell))
+
+        def cells(self, property_name):
+            return [
+                cell
+                for name, cell in self.bound_cells
+                if name == property_name and cell.get_item() is not None
+            ]
+
+        def texts(self, property_name):
+            return [
+                cell.get_child().get_first_child().get_text()
+                for cell in self.cells(property_name)
+            ]
+
+    return Cell_host
+
+
+@unittest.skipUnless(DISPLAY_AVAILABLE, "needs a GDK display")
+class Column_view_tests(unittest.TestCase):
+    """S27/S28 through a real `Gtk.ColumnView` and its real cells."""
+
+    def setUp(self):
+        from gi.repository import Gtk
+
+        try:
+            Gtk.init()
+        except Exception as exc:  # noqa: BLE001
+            self.skipTest(f"no GDK display: {exc}")
+        self.Gtk = Gtk
+        self.windows = []
+
+    def tearDown(self):
+        for window in self.windows:
+            window.destroy()
+        self.windows = []
+        pump_main_context(50)
+
+    def build_view(self, store, attributes):
+        """A column view with the explorer's cells and column sorters."""
+        Gtk = self.Gtk
+        host = cell_host_class()()
+        view = Gtk.ColumnView()
+        columns = {}
+        for attribute in attributes:
+            factory = Gtk.SignalListItemFactory()
+            factory.connect("setup", host.setup, attribute)
+            factory.connect("bind", host.record_bind, attribute)
+            factory.connect("unbind", host.unbind, attribute)
+            column = Gtk.ColumnViewColumn.new(attribute, factory)
+            if attribute != "type_str":
+                sorter = Gtk.CustomSorter.new(compare_rows, attribute)
+                column.set_sorter(sorter)
+            view.append_column(column)
+            columns[attribute] = column
+
+        sorter = Gtk.ColumnView.get_sorter(view)
+        model = Gtk.SortListModel.new(store, sorter)
+        view.set_model(Gtk.MultiSelection.new(model))
+
+        window = Gtk.Window()
+        window.set_child(view)
+        self.windows.append(window)
+        pump_main_context(150)
+        return view, model, host, columns
+
+    def names(self, model):
+        return [
+            model.get_item(index).name
+            for index in range(model.get_n_items())
+        ]
+
+    def test_an_enriched_value_reaches_a_bound_cell(self):
+        row = File_or_directory_info(
+            path="/fake/listing/t19.txt", names_only=True
+        )
+        row.type = "FILE"
+        store = Gio.ListStore.new(File_or_directory_info)
+        store.append(row)
+
+        _view, _model, host, _columns = self.build_view(
+            store, ["size", "date_created_str"]
+        )
+        self.assertTrue(
+            pump_until(lambda: host.texts("size") != []),
+            "the cell was never bound",
+        )
+        self.assertEqual(host.texts("size"), [""])
+        self.assertEqual(host.texts("date_created_str"), [""])
+
+        row.apply_metadata(enriched_metadata(row, size="42 bytes"))
+
+        self.assertTrue(
+            pump_until(lambda: host.texts("size") == ["42 bytes"]),
+            f"the cell still shows {host.texts('size')} without a scroll",
+        )
+        self.assertEqual(
+            host.texts("date_created_str"),
+            ["01/01/2024 00:00"],
+            "the date cell did not follow the enriched value",
+        )
+
+    def test_the_type_icon_follows_the_enriched_type(self):
+        row = File_or_directory_info(
+            path="/fake/listing/t19-link", names_only=True
+        )
+        row.type = "FILE"
+        store = Gio.ListStore.new(File_or_directory_info)
+        store.append(row)
+
+        _view, _model, host, _columns = self.build_view(store, ["type_str"])
+        self.assertTrue(
+            pump_until(lambda: host.icon_manager.calls != []),
+            "the icon cell was never bound",
+        )
+        self.assertEqual(
+            [kind for kind, _path in host.icon_manager.calls], ["file"]
+        )
+
+        # Phase one paints a symlink to a directory as a file; the
+        # enrichment is what turns it into a directory.
+        row.apply_metadata(
+            enriched_metadata(row, type="DIR", is_directory=True)
+        )
+
+        self.assertTrue(
+            pump_until(
+                lambda: host.icon_manager.calls[-1][0] == "folder"
+            ),
+            f"the icon is still {host.icon_manager.calls[-1]}",
+        )
+
+    def test_the_view_shows_the_documented_order_and_keeps_it(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "delta").mkdir()
+            (root / "bravo").mkdir()
+            for name in ("Alpha.txt", "alpha.txt", "Zulu.txt", "mpicc"):
+                (root / name).write_text("x")
+
+            listing = Progressive_listing(root, lambda *args: None)
+            store = listing.build()
+            documented = [
+                store[index].name for index in range(store.get_n_items())
+            ]
+            self.assertEqual(
+                documented,
+                [
+                    "..",
+                    "bravo",
+                    "delta",
+                    "Alpha.txt",
+                    "alpha.txt",
+                    "mpicc",
+                    "Zulu.txt",
+                ],
+            )
+
+            view, model, _host, columns = self.build_view(
+                store,
+                ["type_str", "name", "size", "date_created_str"],
+            )
+            self.assertEqual(
+                self.names(model),
+                documented,
+                "the view re-sorted the phase-one rows",
+            )
+
+            for index in range(1, store.get_n_items()):
+                row = store[index]
+                row.apply_metadata(read_entry_metadata(row.path_file))
+            pump_main_context(150)
+            self.assertEqual(self.names(model), documented)
+
+            view.sort_by_column(
+                columns["name"], self.Gtk.SortType.ASCENDING
+            )
+            pump_main_context(150)
+            self.assertEqual(
+                self.names(model),
+                documented,
+                "a name sort disagreed with the documented order",
+            )
+
+    def test_an_enriched_column_re_sorts_when_it_is_asked_to(self):
+        Gtk = self.Gtk
+        rows = []
+        store = Gio.ListStore.new(File_or_directory_info)
+        back = File_or_directory_info(path="..", names_only=True)
+        back.type = "BACK"
+        store.append(back)
+        for name, is_directory in (
+            ("adir", True),
+            ("afile", False),
+            ("zfile", False),
+        ):
+            row = File_or_directory_info(
+                path=f"/fake/listing/{name}", names_only=True
+            )
+            row.type = "DIR" if is_directory else "FILE"
+            row.is_directory = is_directory
+            store.append(row)
+            rows.append(row)
+
+        view, model, _host, columns = self.build_view(
+            store, ["type_str", "name", "size"]
+        )
+        view.sort_by_column(columns["size"], Gtk.SortType.ASCENDING)
+        pump_main_context(150)
+
+        # Both placeholders are equal, so the view keeps the documented order.
+        self.assertEqual(
+            self.names(model), ["..", "adir", "afile", "zfile"]
+        )
+
+        adir, afile, zfile = rows
+        adir.apply_metadata(enriched_metadata(adir, size_number=0))
+        afile.apply_metadata(enriched_metadata(afile, size_number=99))
+        zfile.apply_metadata(enriched_metadata(zfile, size_number=10))
+        pump_main_context(100)
+        self.assertEqual(
+            self.names(model),
+            ["..", "adir", "afile", "zfile"],
+            "a size sort re-ordered itself without being asked",
+        )
+
+        explorer = explorer_module().Explorer
+
+        class View_host:
+            resort_after_enrichment = explorer.resort_after_enrichment
+            sort_attribute = explorer.sort_attribute
+
+            def __init__(self):
+                self.sort_model = model
+                self.sort_columns = [
+                    (columns["name"], "name"),
+                    (columns["size"], "size_number"),
+                ]
+
+            def sort_by_column(self, column, order):
+                view.sort_by_column(column, order)
+
+        View_host().resort_after_enrichment()
+        pump_main_context(300)
+
+        self.assertEqual(
+            self.names(model),
+            ["..", "adir", "zfile", "afile"],
+            "the enriched sizes never reached the sort",
+        )
+
+
+class Mount_table_cache_tests(unittest.TestCase):
+    """The icon of a folder no longer re-reads the mount tables per cell."""
+
+    def test_the_mount_tables_are_read_once_per_lookup_batch(self):
+        # The icon of a folder walks up its parents, and every visible folder
+        # asks for one; each ancestor used to read /proc/mounts and /etc/fstab
+        # again (S28: cell setup cost).
+        import utilities.file_manager as file_manager
+
+        with (
+            mock.patch.dict(file_manager._TABLE_CACHE, {}, clear=True),
+            mock.patch.object(
+                file_manager, "read_table", wraps=file_manager.read_table
+            ) as reads,
+        ):
+            manager = File_manager()
+            for path in (Path("/"), Path("/usr"), Path("/usr/bin")):
+                manager.get_type_folder(path)
+
+            mount_reads = [
+                call
+                for call in reads.call_args_list
+                if call.args[0] == "/proc/mounts"
+            ]
+            self.assertEqual(
+                len(mount_reads),
+                1,
+                "every folder cell read the mount table again",
+            )
+            self.assertEqual(
+                manager.get_type_folder(Path("/")),
+                {"status": "mount", "msg": "local"},
+            )
 
 
 if __name__ == "__main__":

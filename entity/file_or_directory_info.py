@@ -19,6 +19,70 @@ BROKEN_LINK_DATE = "01/01/1970 00:00"
 BROKEN_LINK_SIZE = "0 bytes"
 BROKEN_LINK_PERMISSIONS = "l---"
 
+# Groups of the documented listing order: the back row first, then
+# directories, then files (S27). Phase one and every column sorter read the
+# same groups, so clicking a column header cannot invent a different order.
+BACK_GROUP = 0
+DIRECTORY_GROUP = 1
+FILE_GROUP = 2
+
+
+def listing_group(name: str, type_str: str) -> int:
+    """The group of one row in the documented explorer order."""
+    if name == "..":
+        return BACK_GROUP
+    if type_str == "DIR":
+        return DIRECTORY_GROUP
+    return FILE_GROUP
+
+
+def name_sort_key(name: str, type_str: str) -> tuple:
+    """
+    The documented order of a directory listing (S27).
+
+    The back row comes first, then directories, then files, each by
+    lower-case name. Names that only differ in case are ordered by the name
+    itself, so the order no longer depends on the order the directory
+    happened to be read in.
+    """
+    return (listing_group(name, type_str), name.lower(), name)
+
+
+def compare_rows(first, second, attribute: str) -> int:
+    """
+    Compare two rows for one column, as a `Gtk.CustomSorter` does.
+
+    Directories come before files and the back row before both, whatever the
+    column; within a group the values decide, and equal values fall back to
+    `name_sort_key`, so a column sorted against phase-one placeholders (all
+    equal) shows exactly the phase-one order, and the comparison is always
+    antisymmetric as a `GtkSorter` requires.
+    """
+    group_first = listing_group(first.name, first.type)
+    group_second = listing_group(second.name, second.type)
+    if group_first != group_second:
+        return -1 if group_first < group_second else 1
+    if group_first == BACK_GROUP:
+        return 0
+
+    if attribute == "name":
+        return _compare_names(first.name, second.name)
+
+    value_first = getattr(first, attribute)
+    value_second = getattr(second, attribute)
+    if value_first != value_second:
+        return -1 if value_first < value_second else 1
+    return _compare_names(first.name, second.name)
+
+
+def _compare_names(first: str, second: str) -> int:
+    """Compare two names the way `name_sort_key` orders them."""
+    lower_first = first.lower()
+    lower_second = second.lower()
+    if lower_first != lower_second:
+        return -1 if lower_first < lower_second else 1
+    return (first > second) - (first < second)
+
 
 def read_entry_metadata(path: Path, entry=None) -> dict:
     """
@@ -109,13 +173,28 @@ class File_or_directory_info(GObject.Object):
 
     __gtype_name__ = "File_or_directory_info"
 
-    # `path` is the only GObject property left: the selected-items views read
-    # it with `get_property("path")`. Every other field is a plain attribute,
-    # because a GObject property write costs a few microseconds and one entry
-    # needs nine of them: that alone was most of the model construction of a
-    # directory with thousands of entries (S24). The column view reads the
-    # rest with `getattr`.
+    # The fields a cell displays are GObject properties, so a cell can bind
+    # one with `bind_property(..., SYNC_CREATE)` and follow the background
+    # enrichment without the view re-splicing the whole store (S28).
+    # `size`, `date_created_str` and `permissions` are written only by the
+    # enrichment (and by the eager constructor), never by phase one, so
+    # binding them costs a big directory nothing.
     path = GObject.Property(type=GObject.TYPE_STRING, default="")
+    size = GObject.Property(type=GObject.TYPE_STRING, default="")
+    date_created_str = GObject.Property(
+        type=GObject.TYPE_STRING, default=""
+    )
+    permissions = GObject.Property(type=GObject.TYPE_STRING, default="")
+
+    # `type` is written once for every row of phase one, and a property write
+    # costs a few microseconds: 5000 of them are ~15 ms of the model build of
+    # a big directory (S24). It stays a plain attribute, and the only cell
+    # that has to follow it listens to this signal, which is emitted only
+    # when the enrichment really changes the type (a symlink to a directory
+    # arrives as a file).
+    __gsignals__ = {
+        "type-changed": (GObject.SignalFlags.RUN_FIRST, None, ()),
+    }
 
     def __init__(
         self,
@@ -132,11 +211,12 @@ class File_or_directory_info(GObject.Object):
         self.is_compressed = False
         self.is_directory: bool = False
         self.is_sys_link: bool = False
-        self.size = ""
         self.size_number = 0
-        self.date_created_str = ""
         self.date_created_float = 0.0
-        self.permissions = ""
+
+        # `size`, `date_created_str` and `permissions` are properties with an
+        # empty default, so they are not written here: a property write is
+        # the expensive part of building one row.
 
         # Phase one of the progressive listing (S25): only the name is known
         # here, so this path may not stat the entry, probe for a compressed
@@ -168,17 +248,25 @@ class File_or_directory_info(GObject.Object):
         Apply metadata read by `read_entry_metadata`.
 
         Main thread only: this mutates the GObject the column view binds to.
+        Only a value that really changed is written, so an enriched row that
+        matches what phase one painted does not notify the cells that show
+        it.
         """
 
         self.is_directory = metadata["is_directory"]
         self.is_sys_link = metadata["is_sys_link"]
         self.is_compressed = metadata["is_compressed"]
-        self.type = metadata["type"]
-        self.size = metadata["size"]
         self.size_number = metadata["size_number"]
-        self.date_created_str = metadata["date_created_str"]
         self.date_created_float = metadata["date_created_float"]
-        self.permissions = metadata["permissions"]
+
+        if self.type != metadata["type"]:
+            self.type = metadata["type"]
+            self.emit("type-changed")
+
+        for field in ("size", "date_created_str", "permissions"):
+            value = metadata[field]
+            if getattr(self, field) != value:
+                setattr(self, field, value)
 
     def to_dict(self) -> dict:
         return {

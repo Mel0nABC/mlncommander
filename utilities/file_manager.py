@@ -4,6 +4,7 @@
 from utilities.i18n import _
 from entity.file_or_directory_info import (
     File_or_directory_info,
+    name_sort_key,
     read_entry_metadata,
 )
 from entity.properties_enty import PropertiesEnty
@@ -25,6 +26,48 @@ from gi.repository import Gio, Gtk, GLib
 gi.require_version("Gtk", "4.0")
 
 
+# The mount table and the fstab are read to pick the icon of a folder, and one
+# icon walks up several parents, so a visible panel used to read both files
+# once per ancestor per cell. The parsed tables are kept for a moment instead:
+# a mount that appears is still noticed, a second later, while painting a
+# directory no longer pays for the reads (S28).
+TABLE_TTL = 2.0
+_TABLE_CACHE = {}
+
+
+def read_table(path: str, skip_comments: bool = False) -> list:
+    """
+    Read the `(device, mount point)` pairs of one mount-like table.
+    """
+    rows = []
+    with open(path) as table:
+        for line in table:
+            line_clean = line.strip()
+            if skip_comments:
+                if not line_clean or line_clean.startswith("#"):
+                    continue
+            dev, mount_point, *_rest = line_clean.split()
+            rows.append((dev, Path(mount_point)))
+    return rows
+
+
+def cached_table(path: str, skip_comments: bool = False) -> list:
+    """
+    The rows of `path`, parsed at most once per `TABLE_TTL`.
+
+    A read that fails raises, exactly as reading the file would, and nothing
+    is cached in that case.
+    """
+    cached = _TABLE_CACHE.get(path)
+    now = monotonic()
+    if cached is not None and now < cached[0]:
+        return cached[1]
+
+    rows = read_table(path, skip_comments)
+    _TABLE_CACHE[path] = (now + TABLE_TTL, rows)
+    return rows
+
+
 class Progressive_listing:
     """
     Names-first listing of one directory, with its metadata filling in later.
@@ -39,7 +82,9 @@ class Progressive_listing:
 
     Cancelling stops the walk at the next entry and is permanent: a cancelled
     listing never publishes again, so a directory the user already left can
-    never touch the model of the one that replaced it.
+    never touch the model of the one that replaced it. A listing that really
+    reached its end calls `on_finished` once, after the last batch, so a view
+    can settle the order the enriched values call for (S28).
     """
 
     # Bound for one delivery: at most this many rows, or whatever is ready
@@ -47,9 +92,12 @@ class Progressive_listing:
     BATCH_SIZE = 100
     BATCH_INTERVAL = 0.05
 
-    def __init__(self, path: Path, publish) -> None:
+    def __init__(self, path: Path, publish, on_finished=None) -> None:
         self.path = Path(path)
         self.publish = publish
+        # Called once, after the last batch, only when the walk reached its
+        # end. Like `publish`, it is called from the worker thread.
+        self.on_finished = on_finished
         self.store = None
         # (row, dir entry, path) for the entries whose metadata is still
         # pending. The worker reads nothing from the GObject: the path it
@@ -73,17 +121,20 @@ class Progressive_listing:
                     is_directory = entry.is_dir(follow_symlinks=False)
                     scanned_entries.append(
                         (
-                            1 if is_directory else 2,
-                            entry.name.lower(),
                             entry,
                             is_directory,
+                            "DIR" if is_directory else "FILE",
                         )
                     )
 
-            # The initial order is the name order of the blocking listing:
-            # directories first, then files, both by lower-case name. Sorting
-            # the names before the rows exist keeps this off the rows.
-            scanned_entries.sort(key=lambda item: (item[0], item[1]))
+            # The initial order is the name order of the blocking listing
+            # (S27): the back row, then directories, then files, each by
+            # lower-case name with case ties ordered by the name itself. The
+            # same key drives every column sorter, and sorting the names
+            # before the rows exist keeps this off the rows.
+            scanned_entries.sort(
+                key=lambda item: name_sort_key(item[0].name, item[2])
+            )
 
             store = Gio.ListStore.new(File_or_directory_info)
 
@@ -98,12 +149,12 @@ class Progressive_listing:
 
             entries = []
 
-            for _group, _lower_name, entry, is_directory in scanned_entries:
+            for entry, is_directory, type_str in scanned_entries:
                 row = File_or_directory_info(
                     path=entry.path, names_only=True
                 )
                 row.is_directory = is_directory
-                row.type = "DIR" if is_directory else "FILE"
+                row.type = type_str
                 entries.append((row, entry, row.path_file))
                 store.append(row)
 
@@ -162,6 +213,9 @@ class Progressive_listing:
 
         if batch and not self.stop_event.is_set():
             self.publish(batch)
+
+        if not self.stop_event.is_set() and self.on_finished is not None:
+            self.on_finished()
 
     def cancel(self) -> None:
         """Stop the enrichment; the listing never publishes afterwards."""
@@ -311,41 +365,33 @@ class File_manager:
 
         return result
 
-    def get_type_from_mounts(self, path: Path) -> str:
+    def get_type_from_mounts(self, path: Path) -> dict:
         """
         Gets information from /proc/mount, to know what type of folder it is
         """
-        with open("/proc/mounts") as f:
-            for line in f:
-                line_clean = line.strip()
-                dev, mp, fstype, *_ = line_clean.split()
-                if Path(mp) == path:
-                    if dev.startswith("/dev"):
-                        return {"status": "mount", "msg": "local"}
-                    elif dev.startswith("//"):
-                        return {"status": "mount", "msg": "network"}
+        for dev, mount_point in cached_table("/proc/mounts"):
+            if mount_point == path:
+                if dev.startswith("/dev"):
+                    return {"status": "mount", "msg": "local"}
+                elif dev.startswith("//"):
+                    return {"status": "mount", "msg": "network"}
 
-            return self.get_types_from_fstab(path)
+        return self.get_types_from_fstab(path)
 
-    def get_types_from_fstab(self, path: Path) -> str:
+    def get_types_from_fstab(self, path: Path) -> dict:
         """
         Gets information from /etc/fstab, to know what type of folder it is
         """
-        with open("/etc/fstab") as f:
-            for line in f:
-                line_clean = line.strip()
-                if not line_clean.startswith("#"):
-                    if not line_clean == "":
-                        dev, mp, fstype, *_ = line_clean.split()
-                        if Path(mp) == path:
-                            if dev.startswith("/dev") or dev.startswith(
-                                "UUID"
-                            ):
-                                return {"status": "fstab", "msg": "local"}
-                            elif dev.startswith("//"):
-                                return {"status": "fstab", "msg": "network"}
+        for dev, mount_point in cached_table(
+            "/etc/fstab", skip_comments=True
+        ):
+            if mount_point == path:
+                if dev.startswith("/dev") or dev.startswith("UUID"):
+                    return {"status": "fstab", "msg": "local"}
+                elif dev.startswith("//"):
+                    return {"status": "fstab", "msg": "network"}
 
-            return {"status": False, "msg": "nothing"}
+        return {"status": False, "msg": "nothing"}
 
     def get_permissions(self, path: Path) -> dict:
         try:
