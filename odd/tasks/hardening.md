@@ -52,6 +52,18 @@ S12. Found by independent verification of T10: the test suite must stay importab
      headless. Display-dependent cases may skip, but the module must import and the
      non-display tests must still run.
 
+S13. From non-blocking finding R2-002: `Information.result_total_files` has a single
+     owner, assigned in the main context only; the worker must not write it before
+     dispatching.
+
+S14. From non-blocking finding R4-COPY-WAIT-ALIVE: the copy wait must not loop
+     forever when its worker is alive but never posts a result. It must end in a
+     bounded time with a user-visible outcome, without losing the cancel path.
+
+S15. From non-blocking finding R2-001: the compression password read must not block
+     forever without posting a result to the queue; the documented contract must
+     match what the code does on every exit path.
+
 ## Tasks
 
 | ID | Task | Specs | Route | Commit |
@@ -66,6 +78,7 @@ S12. Found by independent verification of T10: the test suite must stay importab
 | T8 | Project hygiene: tracked pyproject, pinned deps, dev requirements | S9 | inline | `f81cb2a` |
 | T9 | Move properties scans off GTK main thread without worker GTK access | S9, S10 | scoped worker | `32be48a` |
 | T10 | Stop the permissions poller on early close without stranding a non-daemon thread | S9, S11, S12 | scoped worker | `c28d658`, `9065656` |
+| T11 | Close the actionable review findings without touching delivery | S9, S13-S15 | scoped worker | pending |
 
 ### Delivery shape
 
@@ -247,3 +260,12 @@ the headless contract plus the process-exit contract with durable tests.
 - Headless `env -u DISPLAY -u WAYLAND_DISPLAY unittest discover -s test` ->
   Ran 39, OK (skipped=5). With `DISPLAY=:0`: `pytest -o addopts="" -q` ->
   40 passed, 12 subtests.
+
+### T11 scope (user decision, 2026-11-28)
+
+User chose "Dejar la revisión terminal y seguir corrigiendo": the review stays
+terminal at `native_stop_required` and delivery stays untouched, while the
+actionable findings are fixed. `R3-003` is excluded as a false positive
+(`utilities/remove.py:237` awaits `wait_response_dialog`, which destroys the
+dialog after the future resolves); the escalated `R3-001` and
+`R4-DOWNLOAD-RACE` were never surfaced and stay open for inspection.
