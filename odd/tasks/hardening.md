@@ -105,6 +105,19 @@ S22. While copying, the transfer loop re-listed both directories in a tight loop
 S23. A single copy must not refresh each panel more than once, and must not refresh
      one of them synchronously on the main thread at close.
 
+S24. User report: entering a directory with many entries such as /bin shows a lag,
+     and the visible rows should appear immediately with the rest filling in. Measured
+     on /usr/bin with 5159 entries: scandir with names only takes 2.1 ms,
+     `File_manager.get_path_list` takes 642.8 ms and building the per-entry objects
+     about 550 ms more, all on the main thread before the first paint.
+
+S25. The first paint must show the rows that fit on screen from a names-only pass that
+     does not stat each entry, and the remaining metadata must arrive in batches from a
+     background thread, never blocking the main loop.
+
+S26. Sorting and the search mode must keep working while the metadata arrives, and no
+     GTK call may happen off the main thread.
+
 ## Tasks
 
 | ID | Task | Specs | Route | Commit |
@@ -126,6 +139,7 @@ S23. A single copy must not refresh each panel more than once, and must not refr
 | T15 | Catch a re-prompt in any locale without killing a running command | S9, S19 | scoped worker | `7a00656` |
 | T16 | Keep the user locale for privileged command output while sudo stays untranslated | S9, S20 | scoped worker | `7cde1b5` |
 | T17 | Make network copies fast: large buffer, throttled progress, one refresh | S9, S21-S23 | scoped worker | `36c0d25` |
+| T18 | Progressive listing: names first, metadata enriched in the background | S9, S24-S26 | scoped worker | pending |
 
 ### Delivery shape
 
@@ -473,3 +487,11 @@ Parent diagnosis of the 3 GiB copy (measured): network 8.7 Gbit/s per iperf and
 burst. The ceiling is the mount's single-stream behaviour (`cache=none`,
 `actimeo=0`, no readahead or write-behind), not the application. Recommended fix
 is a mount change the user applies with root: `cache=strict,actimeo=30`.
+
+### T18 measurements (2026-11-28, /usr/bin, 5159 entries)
+
+- `os.scandir` names only: 2.1 ms.
+- `File_manager.get_path_list`: 642.8 ms.
+- `File_or_directory_info` per entry: about 0.9 ms, ~550 ms for the directory.
+- Conclusion: the lag is model construction on the main thread, not GTK drawing;
+  `Gtk.ColumnView` already virtualises rows.
