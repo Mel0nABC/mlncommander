@@ -394,12 +394,9 @@ class ContextBox(Gio.Menu):
         try:
             subprocess.run(["xdg-open", path])
         except Exception:
-            self.show_msg_alert(
-                self.parent,
-                _(
-                    f"""Ha ocurrido algun problema al intentar ejecutar el
-                    archivo:\n{path}"""
-                ),
+            self.action.show_msg_alert(
+                self.main_window,
+                f"{_('Ha ocurrido un problema al intentar ejecutar el archivo')}\n{path}",
             )
 
     def app_chooser(self, *args) -> None:

@@ -558,12 +558,9 @@ class Window(Gtk.ApplicationWindow):
         try:
             if not self.CONFIG_FILE.exists():
                 self.config.create_new_config()
-                with open(self.CONFIG_FILE, "w") as config_file:
-                    yaml.dump(
-                        self.config.to_dict(), config_file, sort_keys=False
-                    )
+                self.write_config_atomic(self.config.to_dict())
             # We open configuration and load in variables.
-            with open(self.CONFIG_FILE, "r+") as config_file:
+            with open(self.CONFIG_FILE, "r", encoding="utf-8") as config_file:
                 data = yaml.safe_load(config_file)
 
                 # GENERAL
@@ -649,19 +646,38 @@ class Window(Gtk.ApplicationWindow):
         """
         try:
             self.config = config
-            # Config is deleted and the entire configuration is saved.
-            with open(self.CONFIG_FILE, "w") as config_file:
-                yaml.dump(config.to_dict(), config_file, sort_keys=False)
+            # Config is written atomically so a crash cannot truncate it
+            self.write_config_atomic(config.to_dict())
 
         except Exception as e:
-            text = _(
-                (
-                    "Ha ocurrido algún error al guardar el archivo de configuración:\n\n"  # noqa : E501
-                    f"{e}\n\n"
-                    "Se carga una versión en memoria, no podrá guardar los cambios."  # noqa : E501
+            text = (
+                _(
+                    "Ha ocurrido algún error al guardar el archivo"
+                    " de configuración"
+                )
+                + f":\n\n{e}\n\n"
+                + _(
+                    "Se carga una versión en memoria, no podrá"
+                    " guardar los cambios."
                 )
             )
             self.action.show_msg_alert(self, text)
+
+    def write_config_atomic(self, data: dict) -> None:
+        """
+        Write the configuration through a temporary file and a rename.
+
+        The previous version truncated the file and then dumped into it:
+        a crash in between left both panes without any configuration.
+        """
+        tmp_path = self.CONFIG_FILE.with_name(self.CONFIG_FILE.name + ".tmp")
+
+        with open(tmp_path, "w", encoding="utf-8") as config_file:
+            yaml.dump(data, config_file, sort_keys=False)
+            config_file.flush()
+            os.fsync(config_file.fileno())
+
+        os.replace(tmp_path, self.CONFIG_FILE)
 
     def get_other_explorer_with_name(self, name: str) -> Explorer:
         """

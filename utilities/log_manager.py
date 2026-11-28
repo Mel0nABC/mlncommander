@@ -19,7 +19,15 @@ class LogManager:
 
         self.APP_USER_PATH = Window.APP_USER_PATH
         self.log_file = Path(f"{self.APP_USER_PATH}/log/mlncommander.log")
-        self.date_str = time.strftime("%A, %d/%m/%Y - %H:%M:%S")
+
+    def now_str(self) -> str:
+        """
+        Current timestamp.
+
+        It is computed per entry: a value frozen at construction made every
+        later log line carry the application startup time.
+        """
+        return time.strftime("%A, %d/%m/%Y - %H:%M:%S")
 
     def print_title_on_log(self) -> bool:
         try:
@@ -34,7 +42,7 @@ class LogManager:
                         "##################################################\n"
                         "########## INICIALIZANDO ARCHIVO  DE LOG #########\n"
                         "##################################################\n"
-                        f"######## {self.date_str}  ########\n"
+                        f"######## {self.now_str()}  ########\n"
                         "##################################################\n"
                     )
                 )
@@ -64,30 +72,36 @@ class LogManager:
         try:
 
             with open(self.log_file, "a", encoding="utf-8") as file:
-                if (
-                    operation == "RENAMED"
-                    or operation == "COPIED"
-                    or operation == "MOVED"
-                    or operation == "DUPLICATED"
+                stamp = self.now_str()
+
+                if operation in (
+                    "RENAMED",
+                    "COPIED",
+                    "MOVED",
+                    "DUPLICATED",
                 ):
-                    row = _(
-                        f"{operation}: {self.date_str} -- {src_path} to {dst_path}\n"  # noqa: E501
-                    )
-                elif operation == "DELETED" or operation == "CREATED":
-                    row = _(f"{operation}: {self.date_str} -- {src_path} \n")
+                    row = f"{operation}: {stamp} -- {src_path} to {dst_path}\n"
+                elif operation in ("DELETED", "CREATED"):
+                    row = f"{operation}: {stamp} -- {src_path} \n"
                 elif operation == "PERMISSIONS":
                     for item in propertyList:
-                        row = _(
-                            f"{operation}: {self.date_str} -- {item.path}:\n"  # noqa: E501
-                            f"\t\tPERMISSIONS: {item.old_permissions} to {item.permissions}\n"  # noqa: E501
+                        row = (
+                            f"{operation}: {stamp} -- {item.path}:\n"
+                            f"\t\tPERMISSIONS: {item.old_permissions}"
+                            f" to {item.permissions}\n"
                         )
                 elif operation == "OWNER_GROUP":
                     for item in propertyList:
-                        row = _(
-                            f"{operation}: {self.date_str} -- {item.path}:\n"  # noqa: E501
-                            f"\t\tOWNER: {item.old_user_name} to {item.user_name}\n"  # noqa: E501
-                            f"\t\tGROUP: {item.old_group_name} to {item.group_name}\n"  # noqa: E501
+                        row = (
+                            f"{operation}: {stamp} -- {item.path}:\n"
+                            f"\t\tOWNER: {item.old_user_name}"
+                            f" to {item.user_name}\n"
+                            f"\t\tGROUP: {item.old_group_name}"
+                            f" to {item.group_name}\n"
                         )
+                else:
+                    # An unknown operation used to raise UnboundLocalError on `row`
+                    return
 
                 file.write(row)
         except Exception as e:

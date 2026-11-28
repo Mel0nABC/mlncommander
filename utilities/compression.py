@@ -39,78 +39,86 @@ class CompressionManager:
             ).start()
 
     def uncompress(self, file: Path, dst_dir: Path, q: Queue) -> dict:
+        """
+        Extract `file` into `dst_dir` and post exactly one result to `q`.
+
+        Every exit path must answer the queue: the caller blocks on it and
+        an unanswered queue froze the whole window.
+        """
         try:
-            print("UNCOMPRESS")
-            if file.is_dir():
-                result = {
-                    "status": False,
-                    "msg": _(("Ha seleccionado una carpeta,")),
-                }
-                q.put(result)
-                return
-            print(4)
-            if self.check_file_compressed_ratio(file):
-                print(5)
-                result = {
-                    "status": False,
-                    "msg": _(
-                        (
-                            "El ratio de compresión es demasiado elevado,"
-                            " por seguridad, no se descomprimirá"
-                        )
-                    ),
-                }
-                q.put(result)
-                return
-            print(6)
-            cmd = [
-                self.EXEC_SEVEN_Z_TYPE,
-                "l",
-                file,
-            ]
-            print("AQUI AQUI")
-            p = subprocess.run(cmd, capture_output=True, text=True)
-            print(p)
-            if p.returncode != 0:
-                result = {
-                    "status": False,
-                    "msg": _("El archivo no es compatible con 7z"),
-                }
-                q.put(result)
-                return
-
-            # Only test password to check if the file have
-            cmd = [self.EXEC_SEVEN_Z_TYPE, "t", file, "-pNothingTheNothing123"]
-
-            check_pass = subprocess.run(cmd, capture_output=True, text=True)
-
-            password = ""
-
-            if "password" in check_pass.stderr:
-                to_work = Queue()
-                self.compression_win.get_archivo_password(to_work, file)
-                pass_response = to_work.get()
-                if pass_response["status"]:
-                    password = pass_response["msg"]
-                else:
-                    result = {
-                        "status": False,
-                        "msg": _("Cancelado en la solicitud de contraseña"),
-                    }
-                    q.put(result)
-                    return
-
-            result = self.uncompress_file_with_7z(file, dst_dir, password)
-            q.put(result)
-            return
-        except FileExistsError as e:
+            result = self.uncompress_worker(file, dst_dir)
+        except Exception as e:
             result = {
                 "status": False,
-                "msg": _(f"Ha ocurrido algun error:\n\n{e}"),
+                "msg": f"{_('Ha ocurrido algún error')}:\n{e}",
             }
-            q.put(result)
-        except ZeroDivisionError as e:
-            print(e)
+
+        q.put(result)
+        return result
+
+    def uncompress_worker(self, file: Path, dst_dir: Path) -> dict:
+        """
+        Do the extraction work and return the result
+        """
+        if not self.EXEC_SEVEN_Z_TYPE:
+            return {
+                "status": False,
+                "msg": _(
+                    "No se encontró el binario 7z necesario para"
+                    " descomprimir"
+                ),
+            }
+
+        if file.is_dir():
+            return {
+                "status": False,
+                "msg": _(("Ha seleccionado una carpeta,")),
+            }
+
+        if self.check_file_compressed_ratio(file):
+            return {
+                "status": False,
+                "msg": _(
+                    (
+                        "El ratio de compresión es demasiado elevado,"
+                        " por seguridad, no se descomprimirá"
+                    )
+                ),
+            }
+
+        cmd = [
+            self.EXEC_SEVEN_Z_TYPE,
+            "l",
+            file,
+        ]
+        p = subprocess.run(cmd, capture_output=True, text=True)
+
+        if p.returncode != 0:
+            return {
+                "status": False,
+                "msg": _("El archivo no es compatible con 7z"),
+            }
+
+        # Only test password to check if the file have
+        cmd = [self.EXEC_SEVEN_Z_TYPE, "t", file, "-pNothingTheNothing123"]
+
+        check_pass = subprocess.run(cmd, capture_output=True, text=True)
+
+        password = ""
+
+        if "password" in check_pass.stderr:
+            to_work = Queue()
+            self.compression_win.get_archivo_password(to_work, file)
+            pass_response = to_work.get()
+            if pass_response["status"]:
+                password = pass_response["msg"]
+            else:
+                return {
+                    "status": False,
+                    "msg": _("Cancelado en la solicitud de contraseña"),
+                }
+
+        return self.uncompress_file_with_7z(file, dst_dir, password)
 
     def uncompress_file_with_7z(
         self, path: Path, dst_dir: Path, password: str
@@ -154,6 +162,8 @@ class CompressionManager:
                 texto = output.decode("utf-8")
 
                 if "Wrong password" in texto:
+                    if self.uncompress_popen:
+                        self.uncompress_popen.kill()
                     return {
                         "status": False,
                         "msg": _("contraseña errónea"),
@@ -249,11 +259,21 @@ class CompressionManager:
         return total_size_uncompressed_all_files < free_space
 
     def check_file_compressed_ratio(self, file: Path) -> bool:
+        """
+        True when the archive expands to an unsafe ratio.
+
+        An archive whose sizes cannot be read is not treated as unsafe:
+        returning None here silently disabled the guard and could raise
+        TypeError on the division.
+        """
+        if not self.EXEC_SEVEN_Z_TYPE:
+            return False
+
         cmd = [self.EXEC_SEVEN_Z_TYPE, "l", file]
         res = subprocess.run(cmd, capture_output=True, text=True)
 
         if res.returncode != 0:
-            return
+            return False
 
         total_size_uncompressed = None
         total_size_compressed = None
@@ -265,15 +285,32 @@ class CompressionManager:
                 total_size_compressed = int(m.group(2))
                 break
 
+        if total_size_uncompressed is None or total_size_compressed is None:
+            return False
+
         if total_size_compressed == 0:
             total_size_compressed = 0.1
 
         return (total_size_uncompressed / total_size_compressed) > 500
 
     def validate_7zip_installed(self) -> str:
+        """
+        Return the 7z binary to use, or an empty string when none is usable.
+
+        Returning a path without checking that it exists and is executable
+        made every later call fail inside a worker thread with
+        FileNotFoundError, leaving the caller waiting forever.
+        """
         import App
 
-        path = Path(f"{App.APP_HOME}/files/7zip/7z")
-        if not shutil.which("7z"):
-            return str(path)
-        return "7z"
+        on_path = shutil.which("7z")
+
+        if on_path:
+            return on_path
+
+        bundled = Path(f"{App.APP_HOME}/files/7zip/7z")
+
+        if bundled.is_file() and os.access(bundled, os.X_OK):
+            return str(bundled)
+
+        return ""

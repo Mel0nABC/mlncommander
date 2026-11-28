@@ -87,13 +87,14 @@ class RenameWindow(Gtk.Popover):
 
         if new_name == self.dst_info.name:
             self.popdown()
-        else:
-            response = self.rename_logic.rename(self.dst_info, new_name)
-            status = response["status"]
-            msg = response["msg"]
+            return
 
-        if not status:
-            self.action.show_msg_alert(self.win, msg)
+        response = self.rename_logic.rename(self.dst_info, new_name)
+
+        if not response["status"]:
+            self.action.show_msg_alert(self.win, str(response["msg"]))
+            self.popdown()
+            return
 
         self.explorer.load_new_path(self.explorer.actual_path)
 

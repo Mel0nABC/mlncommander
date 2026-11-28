@@ -9,7 +9,6 @@ from threading import Thread
 from queue import Empty
 import subprocess
 from pathlib import Path
-import time
 import shutil
 import pwd
 import grp
@@ -50,13 +49,12 @@ class File_manager:
             p.start()
 
             try:
-                msg = q.get()
+                msg = q.get(timeout=60)
             except Empty:
-
-                if p.exitcode == 0:
-                    return True
-                else:
-                    return False
+                # threading.Thread has no exitcode attribute and the previous
+                # branch was unreachable with a blocking read
+                print(f"Timeout listing {path}")
+                return False
 
             if msg["status"]:
                 ordered_list = msg["data"]
@@ -221,7 +219,8 @@ class File_manager:
         self, win: Gtk.Window = None, path_list: list[PropertiesEnty] = None
     ) -> bool:
         try:
-            cmd_to_execute = ""
+            commands = []
+            needs_password = False
             for propertieenty in path_list:
                 path = Path(propertieenty.path)
                 permissions = propertieenty.permissions
@@ -281,21 +280,25 @@ class File_manager:
                 st = os.stat(path)
                 file_user_id = st.st_uid
 
-                recursive_str = " "
+                argv = ["chmod"]
                 if propertieenty.recursive:
-                    recursive_str += " -R "
+                    argv.append("-R")
+                argv.extend([mode_str, str(path)])
+                commands.append(argv)
 
-                cmd_to_execute += f"chmod{recursive_str}{mode_str} {path} && "
+                if actual_user_id != file_user_id:
+                    needs_password = True
 
-            cmd_to_execute = cmd_to_execute.rstrip(" &&")
+            if not commands:
+                return {
+                    "status": False,
+                    "msg": _("No hay ninguna ruta válida"),
+                }
 
-            with_pass = not actual_user_id == file_user_id
-
-            return self.execute_cmd(win, cmd_to_execute, with_pass)
+            return self.execute_cmds(win, commands, needs_password)
 
         except PermissionError as e:
-            return {"status": False, "msg": e}
-        return {"status": True, "msg": True}
+            return {"status": False, "msg": str(e)}
 
     def change_owner_group(
         self, win: Gtk.Window, path_list: list[Path]
@@ -322,7 +325,8 @@ class File_manager:
                         except KeyError:
                             return {
                                 "status": False,
-                                "msg": _(f"El usuario {user_str}, no existe"),
+                                "msg": f"{_('El usuario no existe')}: "
+                                f"{user_str}",
                             }
 
                         try:
@@ -330,123 +334,162 @@ class File_manager:
                         except KeyError:
                             return {
                                 "status": False,
-                                "msg": _(f"El grupo {group_str}, no existe"),
+                                "msg": f"{_('El grupo no existe')}: "
+                                f"{group_str}",
                             }
 
                         filtered_list.append(propertyenty)
 
-            cmd_to_execute = ""
-            recursive_str = ""
+            commands = []
             for propertyenty in filtered_list:
 
-                user_name = propertyenty.user_name
-                group_name = propertyenty.group_name
-                path = propertyenty.path
-
+                argv = ["chown"]
                 if propertyenty.recursive:
-                    recursive_str = "-R"
+                    argv.append("-R")
 
-                cmd_to_execute += (
-                    f"chown {recursive_str} "
-                    f"{user_name}:{group_name} {path} && "
+                argv.append(
+                    f"{propertyenty.user_name}:{propertyenty.group_name}"
                 )
+                argv.append(str(propertyenty.path))
+                commands.append(argv)
 
-            cmd_to_execute = cmd_to_execute.rstrip(" &&")
+            if not commands:
+                return {
+                    "status": False,
+                    "msg": _("No hay ninguna ruta válida"),
+                }
 
-            return self.execute_cmd(win, cmd_to_execute, True)
+            return self.execute_cmds(win, commands, True)
 
         except PermissionError as e:
-            return {"status": False, "msg": e}
+            return {"status": False, "msg": str(e)}
 
-    def execute_cmd(
-        self, win: Gtk.Window, cmd_to_execute: str, with_pass: bool
+    def execute_cmds(
+        self, win: Gtk.Window, commands: list[list[str]], with_pass: bool
     ) -> dict:
-        if not shutil.which("pkexec"):
-            cmd_to_execute = f"'{cmd_to_execute}'"
-            # When pkexec is not available to request the password.
-            q = Queue()
+        """
+        Run several argument vectors in order, stopping at the first failure
+        """
+        for argv in commands:
+            result = self.execute_cmd(win, argv, with_pass)
 
-            passwd = ""
-            with_root_str = ""
-            if with_pass:
-
-                def work(win, q):
-                    from views.pop_up_windows.password_entry import (
-                        PasswordWindow,
-                    )
-
-                    PasswordWindow(
-                        win, q, "Es necesario que te identifique como root"
-                    )
-
-                GLib.idle_add(work, win, q)
-                passwd = q.get()["msg"]
-                with_root_str = "sudo -S "
-
-                if passwd.lower() == "cancel":
-                    return {"status": False, "msg": "Operación cancelada"}
-
-            exec_str = (
-                "faillock --user $(whoami) --reset;"
-                f"echo '{passwd}' | "
-                f"{with_root_str}bash -c {cmd_to_execute};"  # noqa: E501
-                "sudo -k;"
-                " exit\n"
-            )
-
-            return self.exec_tty_cmd(exec_str)
-        else:
-            if with_pass:
-                cmd = ["pkexec", "bash", "-c"]
-            else:
-                cmd = ["bash", "-c"]
-
-            cmd.append(cmd_to_execute)
-
-        res = subprocess.run(cmd, capture_output=True, text=True)
-
-        if res.returncode != 0:
-            return {"status": False, "msg": res.stderr}
+            if not result["status"]:
+                return result
 
         return {"status": True, "msg": True}
 
-    def exec_tty_cmd(self, exec_str: str):
+    def ask_password(self, win: Gtk.Window) -> str | None:
+        """
+        Ask the user for a password. Returns None when cancelled.
+        """
+        q = Queue()
 
+        def work(win: Gtk.Window, q: Queue) -> None:
+            from views.pop_up_windows.password_entry import PasswordWindow
+
+            PasswordWindow(win, q, _("Root privileges required"))
+
+        GLib.idle_add(work, win, q)
+        answer = q.get().get("msg") or ""
+
+        if str(answer).strip().lower() in ("cancel", ""):
+            return None
+
+        return str(answer)
+
+    def execute_cmd(
+        self, win: Gtk.Window, argv: list[str], with_pass: bool
+    ) -> dict:
+        """
+        Run a command without a shell.
+
+        Only an argument vector is accepted: a file name containing `;`,
+        `$(...)` or spaces stays a single argument and can never be
+        interpreted as shell syntax.
+        """
+        if not isinstance(argv, (list, tuple)) or not argv:
+            return {"status": False, "msg": _("Comando no válido")}
+
+        argv = [str(part) for part in argv]
+
+        if shutil.which("pkexec"):
+            cmd = (["pkexec"] + argv) if with_pass else argv
+
+            res = subprocess.run(cmd, capture_output=True, text=True)
+
+            if res.returncode != 0:
+                return {"status": False, "msg": res.stderr.strip()}
+
+            return {"status": True, "msg": True}
+
+        # No polkit available: ask for the password and feed it on stdin
+        if with_pass:
+            passwd = self.ask_password(win)
+
+            if passwd is None:
+                return {"status": False, "msg": _("Operación cancelada")}
+
+            return self.run_with_sudo(argv, passwd)
+
+        res = subprocess.run(argv, capture_output=True, text=True)
+
+        if res.returncode != 0:
+            return {"status": False, "msg": res.stderr.strip()}
+
+        return {"status": True, "msg": True}
+
+    def run_with_sudo(self, argv: list[str], passwd: str) -> dict:
+        """
+        Run `argv` under sudo, writing the password to a pty.
+
+        The password is never part of the command line nor of a shell
+        string, so it cannot be exposed in the process list.
+        """
         import pty
 
         master_fd, slave_fd = pty.openpty()
-        cmd = ["bash"]
-        process = subprocess.Popen(
-            cmd,
-            stdin=slave_fd,
-            stdout=slave_fd,
-            stderr=slave_fd,
-            text=True,
-        )
 
-        # Wait a bit for the initial prompt to appear
-        time.sleep(0.2)
+        try:
+            process = subprocess.Popen(
+                ["sudo", "-S", "-k", "--"] + argv,
+                stdin=slave_fd,
+                stdout=slave_fd,
+                stderr=slave_fd,
+                text=True,
+            )
+        finally:
+            os.close(slave_fd)
 
-        os.write(master_fd, exec_str.encode())
-        os.close(slave_fd)
+        os.write(master_fd, (passwd + "\n").encode())
+
+        output = ""
         while process.poll() is None:
             try:
-                output = os.read(master_fd, 1024)
-                if not output:
-                    break
-                text = output.decode("utf-8")
-
-                if (
-                    "sudo: no password was provided" in text
-                    or "incorrect password" in text
-                ):
-                    return {
-                        "status": False,
-                        "msg": _("Password incorrecto"),
-                    }
-                    break
+                chunk = os.read(master_fd, 1024)
             except OSError:
-                continue
+                break
+
+            if not chunk:
+                break
+
+            output += chunk.decode("utf-8", errors="replace")
+
+        os.close(master_fd)
+        process.wait()
+
+        if process.returncode != 0:
+            lowered = output.lower()
+
+            if (
+                "incorrect password" in lowered
+                or "no password was provided" in lowered
+            ):
+                return {"status": False, "msg": _("Password incorrecto")}
+
+            return {
+                "status": False,
+                "msg": output.strip() or _("La operación falló"),
+            }
 
         return {"status": True, "msg": True}
 
@@ -538,11 +581,6 @@ class File_manager:
         self, win: Gtk.ApplicationWindow, path: Path, mount: bool
     ) -> dict:
 
-        cmd = ""
+        argv = ["mount" if mount else "umount", str(path)]
 
-        if mount:
-            cmd = f"mount {path}"
-        else:
-            cmd = f"umount {path}"
-
-        return self.execute_cmd(win, cmd, True)
+        return self.execute_cmd(win, argv, True)
