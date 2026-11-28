@@ -448,3 +448,28 @@ Read-only attribution against base b3534e6. All three are candidate-caused:
   the worker error instead of the network-loss dialog.
 - Evidence: `pytest -o addopts="" -q` -> 83 passed, 23 subtests; headless
   `unittest discover -s test` -> Ran 82, OK (skipped=6).
+
+### T17 verification (2026-11-28)
+
+No blockers. Independent reproduction on the share: `shutil.copy`/sendfile median
+247.7 MB/s (best 259.4) against the committed worker's median 724.4 MB/s (best
+790.7), 2.92x, 16/16 copies byte-identical; local penalty 0.93x, as documented.
+
+Important caveat from that verification, which matches the parent's own diagnosis
+of the user's 3 GiB copy: when the mount itself delivers 35-120 MB/s, the buffer
+change makes no difference (0.86-0.99x). The win only exists above roughly
+250 MB/s per stream, so a share that is slow in every client is a mount or server
+problem, not an application one.
+
+Also verified: copy correctness across sizes and modes, cancellation and failure
+leaving only their own partial, the close path never blocking the main thread,
+pacing (0 listings while a file is written, at most one per interval otherwise),
+and exactly one refresh per panel. Mutation checks confirmed the new tests bite.
+Durable tests from that verification live in `test/test_copy_pacing_verifier.py`.
+
+Parent diagnosis of the 3 GiB copy (measured): network 8.7 Gbit/s per iperf and
+1.076 GB/s aggregate with four parallel readers; a single stream reaches only
+176-422 MB/s, and sustained writes settle at about 200 MB/s after the server cache
+burst. The ceiling is the mount's single-stream behaviour (`cache=none`,
+`actimeo=0`, no readahead or write-behind), not the application. Recommended fix
+is a mount change the user applies with root: `cache=strict,actimeo=30`.
