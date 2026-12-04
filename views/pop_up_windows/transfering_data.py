@@ -244,6 +244,7 @@ class Transfering(Gtk.Window):
     def to_background(self, button: Gtk.Button = None) -> None:
         if self.grid is not None:
 
+            self.grid.get_parent().remove(self.grid)
             self.set_child(None)
 
             self.grid.get_style_context().add_class("to_down_explorer")
@@ -305,9 +306,7 @@ class Transfering(Gtk.Window):
             self.grid.attach(self.lbl_size, 1, 2, 1, 1)
             self.grid.attach(self.btn_cancel, 1, 3, 1, 1)
 
-        GLib.idle_add(
-            self.win.to_down_explorer, self.dst_explorer.name, self.grid
-        )
+        self.win.to_down_explorer(self.dst_explorer.name, self.grid)
         self.hide()
 
     def finish_background(self) -> None:
