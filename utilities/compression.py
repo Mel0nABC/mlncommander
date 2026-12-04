@@ -251,9 +251,7 @@ class CompressionManager:
                     i.unlink()
         else:
             GLib.idle_add(progress.set_fraction, 1)
-            compress_win.compress_activate = False
             compress_win.stop_compress = False
-            compress_win.btn_extract.set_label(label=_("Comprimir"))
 
         compress_win.compress_popen = None
 

@@ -209,7 +209,12 @@ class CompressWindow(Gtk.Window):
             self.stop_compress = False
             self.compress_activate = True
             button.set_label(label=_("Cancelar"))
-            t = threading.Thread(target=self.start_compress)
+            cmd, file_name, output_file = self.prepare_compress()
+            self.disable_grid_pannel()
+            t = threading.Thread(
+                target=self.start_compress,
+                args=(cmd, file_name, output_file),
+            )
             t.start()
         else:
 
@@ -228,10 +233,7 @@ class CompressWindow(Gtk.Window):
 
         self.grid.get_child_at(2, 5).set_sensitive(True)
 
-    def start_compress(self) -> None:
-
-        self.disable_grid_pannel()
-
+    def prepare_compress(self) -> tuple[list[str], str, str]:
         file_name = self.file_name_entry.get_text().strip()
         file_name = file_name.replace(" ", "")
         compression_lvl = self.spin_button.get_value_as_int()
@@ -294,7 +296,11 @@ class CompressWindow(Gtk.Window):
         cmd.append(str(self.output_file_path))
 
         cmd = cmd + path_list
+        return cmd, file_name, output_file
 
+    def start_compress(
+        self, cmd: list[str], file_name: str, output_file: str
+    ) -> None:
         self.compression_manager.compress_work(
             self,
             self.win,
@@ -305,8 +311,12 @@ class CompressWindow(Gtk.Window):
             self.dst_explorer,
         )
 
-        self.enable_grid_pannel()
+        GLib.idle_add(self.finish_compress)
 
+    def finish_compress(self) -> None:
+        self.enable_grid_pannel()
+        self.btn_extract.set_label(_("Comprimir"))
+        self.compress_activate = False
         if self.in_background:
             self.horizontal_button.remove(self.btn_extract)
 
@@ -341,20 +351,26 @@ class CompressWindow(Gtk.Window):
         self.win.key_connect()
 
     def verify_on_exit(self, destroy: bool) -> bool:
+        current_process = self.compress_popen
+        if current_process is None:
+            return False
 
         mm = ConfirmWindow(self.win)
 
         async def response():
             response = await mm.wait_response_async()
-            if response:
+            if (
+                response
+                and self.compress_activate
+                and self.compress_popen is current_process
+            ):
                 self.stop_compress = True
-                self.compress_popen.kill()
+                current_process.kill()
                 if destroy:
                     GLib.idle_add(self.destroy)
                     GLib.idle_add(self.win.key_connect)
-                else:
-                    GLib.idle_add(self.btn_extract.set_label, _("Comprimir"))
-                    self.compress_activate = False
+                # Keep the operation active until the worker has finished;
+                # otherwise a second job can start while the old one exits.
 
         asyncio.ensure_future(response())
 
