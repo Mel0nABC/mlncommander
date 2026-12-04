@@ -132,13 +132,16 @@ class UncompressWindow(Gtk.Window):
             time.sleep(0.1)
 
         self.on_stop_uncompress()
+        GLib.idle_add(self.finish_uncompress, output_text)
+
+    def finish_uncompress(self, output_text: str) -> None:
         info_label = Gtk.Label.new(output_text)
         info_label.set_margin_top(20)
         info_label.set_margin_bottom(20)
 
         self.horizontal_button.remove(self.btn_extract)
         self.horizontal_button.remove(self.btn_background)
-        GLib.idle_add(self.vertical_files.append, info_label)
+        self.vertical_files.append(info_label)
 
     def add_new_label(self, file: Path) -> None:
 
